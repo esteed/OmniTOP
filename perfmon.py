@@ -36,6 +36,7 @@ import time
 import winreg
 from ctypes import wintypes
 
+import gpumon
 import latency
 import netwatch
 from settings import AGENT_PORT
@@ -47,6 +48,7 @@ ECHO_MS = latency.SITE_MS     # between round trips to each site, while a Networ
 ECHO_IDLE = 5.0               # seconds the timing goes on after the page closes: a quick look back costs nothing
 ECHO_SINCE = "2.3"            # the version whose agents time Google, Microsoft and AT&T
 PROCIO_MS = 1000              # how often processes' disk I/O comes, while a Disk page shows a measure by process
+GPU_MS = 1000                 # how often a remote machine's GPU figures come, while its GPU page shows
 PROCIO_HOLD = 30.0            # seconds a request for it lasts, unless it's made again
 PROCIO_TOP = 16               # processes sent per disk; the rest together as "(other)"
 
@@ -602,6 +604,7 @@ class Machine:
         self.echo = True                                   # whether it measures its adapters' latency
         self.echo_note = ""                                # and why not
         self.ip = ""                                       # the address it's reached at
+        self.gpu = {"can": True, "note": ""}               # whether its GPU page can show figures, and why not
 
     def meta(self) -> dict:
         return {"id": self.id, "name": self.name, "detail": self.detail, "state": self.state, "status": self.status,
@@ -611,7 +614,7 @@ class Machine:
                 "ports": {"can": self.ports, "note": self.ports_note, "dynamic": self.dynamic, "error": self.ports_error,
                           "nets": self.ports_nets},
                 "procio": self.procio,
-                "lat": {"can": self.echo, "note": self.echo_note},
+                "lat": {"can": self.echo, "note": self.echo_note}, "gpu": self.gpu,
                 "nets": [i.meta() for i in self.nets], "disks": [i.meta() for i in self.disks]}
 
 
@@ -633,12 +636,13 @@ class TaggedHub:
 
 
 class RemoteScans:
-    """A ScanWatch for each remote machine that sends probes, all stepped by one thread."""
+    """A ScanWatch and a TelnetWatch for each remote machine that sends probes, all stepped by one thread."""
 
     def __init__(self, hub) -> None:
         self.hub = hub
         self.lock = threading.Lock()
         self.watches: dict[str, netwatch.ScanWatch] = {}
+        self.telnets: dict[str, netwatch.TelnetWatch] = {}
         self.thread: threading.Thread | None = None
         self.stopping = threading.Event()
 
@@ -647,26 +651,44 @@ class RemoteScans:
             w = self.watches.get(mid)
             if w is None:
                 w = self.watches[mid] = netwatch.ScanWatch(TaggedHub(self.hub, mid))
+                w.telnet = self._telnet(mid)
             if self.thread is None:
                 self.thread = threading.Thread(target=self._run, name="remote scans", daemon=True)
                 self.thread.start()
             return w
+
+    def _telnet(self, mid: str) -> netwatch.TelnetWatch:
+        t = self.telnets.get(mid)
+        if t is None:
+            t = self.telnets[mid] = netwatch.TelnetWatch(TaggedHub(self.hub, mid))
+        return t
+
+    def telnet(self, mid: str) -> netwatch.TelnetWatch:
+        """That machine's telnet watch (the ports it sends feed it)."""
+        return self.get(mid).telnet
 
     def keep(self, mids) -> None:
         """Forget the machines that are no longer listed."""
         with self.lock:
             for mid in [m for m in self.watches if m not in mids]:
                 del self.watches[mid]
+            for mid in [m for m in self.telnets if m not in mids]:
+                del self.telnets[mid]
 
     def views(self) -> list[dict]:
         with self.lock:
             watches = list(self.watches.items())
         return [{"m": mid, **v} for mid, w in watches for v in w.views()]
 
+    def telnet_views(self) -> list[dict]:
+        with self.lock:
+            telnets = list(self.telnets.items())
+        return [{"m": mid, **v} for mid, t in telnets for v in t.views()]
+
     def _run(self) -> None:
         while not self.stopping.wait(netwatch.ScanWatch.STEP):
             with self.lock:
-                watches = list(self.watches.values())
+                watches = list(self.watches.values()) + list(self.telnets.values())
             for w in watches:
                 w.beat()
 
@@ -800,6 +822,7 @@ class RemoteAgent:
         self._connected = False
         self._waiters: dict[int, list] = {}                # port -> [[event, details]] asked of the agent
         self.ports_net: str | None = None                  # the adapter its Ports page shows, or None for all
+        self.gpu_name = ""                                 # its GPU's name, from its memory samples
         self._forget()
 
     def _forget(self) -> None:
@@ -896,6 +919,12 @@ class RemoteAgent:
             out += (f"ports {REMOTE_PORTS_MS}\n" if self.monitor.wants_ports(self.machine.id) else "ports off\n") + "probes on\n"
         if "procio" in self.can:
             out += f"procio {PROCIO_MS}\n" if self.monitor.wants_procio(self.machine.id) else "procio off\n"
+        if "counters" in self.can or "nvidia" in self.can:   # the GPU page: Windows' counters, or nvidia-smi and /sys
+            if self.monitor.wants_gpu(self.machine.id):
+                spec = {"counters": gpumon.REMOTE_COUNTERS} if "counters" in self.can else gpumon.linux_feed_spec()
+                out += f"feed gpu {GPU_MS} " + json.dumps(spec, separators=(",", ":")) + "\n"
+            else:
+                out += "feed gpu off\n"
         if "echo" in self.can:                             # the sites; 2.2's agents, their gateways
             on = self.monitor.wants_echo(self.machine.id)
             out += "echo off\n" if not on else latency.command(ECHO_MS) if "sites" in self.can else f"echo {ECHO_MS}\n"
@@ -1056,6 +1085,9 @@ class RemoteAgent:
                    "out": num(d["out"]), "si": num(d.get("si", 0)), "so": num(d.get("so", 0)), "p": rows, "s": own}
         except (ValueError, KeyError, TypeError, IndexError, AttributeError):
             return
+        for r in rows + own:                               # telnet there: its end, the other end
+            if r[0] == netwatch.TELNET:
+                self.monitor.remote_scans.telnet(self.machine.id).traffic(r[1] + r[3], r[2] + r[4], r[5] if len(r) > 5 else "")
         self.monitor.hub.publish(json.dumps(out, separators=(",", ":")), "rports")
 
     # 'probes {"t": now, "p": [[time, remote, port, 0 TCP | 1 UDP, "open" | "closed", remote port, local address]]}'
@@ -1141,6 +1173,13 @@ class RemoteAgent:
         m.ports, m.dynamic, m.ports_error = "ports" in self.can, None, ""
         m.ports_nets = "portsnet" in self.can
         m.procio = "procio" in self.can
+        if "counters" in self.can or "nvidia" in self.can:
+            m.gpu = {"can": True, "note": ""}
+        elif m.os == "macos":
+            m.gpu = {"can": False, "note": "OmniTOP doesn't read a Mac's GPU yet."}
+        else:
+            m.gpu = {"can": False, "note": f"Its agent ({m.version or 'an older one'}) doesn't send GPU figures. "
+                                           "Install OmniTOP 2.1's agent there or later to see them."}
         if m.ports:
             m.ports_note = ""
         elif m.os == "macos":
@@ -1217,6 +1256,9 @@ class RemoteAgent:
     # 'disks {"t": ms, "files": {"/proc/diskstats": ...}}' or 'disks {"t": ms, "diskperf": {"C:": [...]}}'
     def _feed(self, rest: str) -> None:
         name, _, text = rest.partition(" ")
+        if name == "gpu":
+            self._gpu(text)
+            return
         if name != "disks":
             return
         try:
@@ -1248,6 +1290,21 @@ class RemoteAgent:
             self.monitor.add_remote(self.machine.id, self.machine.version_no, self._map(ms / 1000, arrival),
                                     [max(0.0, min(100.0, pct))], [], [])
 
+    def _gpu(self, text: str) -> None:
+        """Its GPU feed: a Windows agent's counters, or a Linux agent's nvidia-smi rows and /sys files."""
+        if not self.monitor.wants_gpu(self.machine.id):
+            return
+        try:
+            d = json.loads(text)
+            adapters = (gpumon.from_windows_feed(d.get("counters") or {}, self.gpu_name) if "counters" in self.can
+                        else gpumon.from_linux_feed(d))
+        except (ValueError, TypeError, KeyError, AttributeError, IndexError):
+            return
+        note = "" if adapters else ("No GPU with figures was found there." if "counters" in self.can else
+                                    "No GPU with figures was found there: OmniTOP reads NVIDIA's with nvidia-smi, "
+                                    "and AMD's and Intel's from /sys.")
+        self.monitor.publish_gpu(self.machine.id, adapters, note)
+
     def _memory(self, text: str, arrival: float) -> None:
         try:
             d = json.loads(text)
@@ -1255,6 +1312,8 @@ class RemoteAgent:
             return
         if not isinstance(d, dict):
             return
+        if isinstance(d.get("gpu"), dict) and d["gpu"].get("name"):
+            self.gpu_name = str(d["gpu"]["name"])[:96]     # what its GPU feed can't say
         d["t"] = round(arrival, 3)
         d["iv"] = self.monitor.rates_for(self.machine.id)[1]
         d["os"] = self.machine.os
@@ -1680,6 +1739,70 @@ class LocalPerf:
 # The sampler: this PC every tick, plus whatever the remote machines sent
 # ---------------------------------------------------------------------------
 
+class GpuWatch:
+    """The GPU page's figures for this PC (gpumon.LocalGpus) or the demo's machines: once a second
+    while that page shows one of them. Remote machines' come from their agents' feeds instead."""
+
+    EVERY = 1.0
+    IDLE = 60.0                                            # seconds unwanted before this PC's counters are let go
+
+    def __init__(self, mon: "PerfMonitor") -> None:
+        self.mon = mon
+        self.local = None
+        self.error, self.retry, self.idle = "", 0.0, 0.0
+        self.demos: dict[str, gpumon.DemoGpus] = {}
+        self._stop = threading.Event()
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, name="gpu", daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _target(self) -> str | None:
+        mon = self.mon
+        if mon.wants_gpu("local"):
+            return "local"
+        if mon.mode == "demo" and mon.focus and mon.wants_gpu(mon.focus):
+            return mon.focus
+        return None
+
+    def _run(self) -> None:
+        while not self._stop.wait(0.0):
+            began = time.monotonic()
+            mid = self._target()
+            if mid is None:
+                if self.local is not None and began - self.idle > self.IDLE:
+                    self.local.close()
+                    self.local = None
+                self._stop.wait(0.3)
+                continue
+            self.idle = began
+            if self.mon.mode == "demo":
+                number = 0 if mid == "local" else sum(map(ord, mid))
+                if number % 4 == 3:                        # some demo machines have no GPU of their own
+                    self.mon.publish_gpu(mid, [], "No GPU with figures was found there.")
+                else:
+                    if mid not in self.demos:
+                        self.demos[mid] = gpumon.DemoGpus(number, "Simulated GPU 24 GB" if mid == "local" else "Simulated GPU 16 GB")
+                    self.mon.publish_gpu(mid, self.demos[mid].sample(), "")
+            else:
+                if self.local is None and began >= self.retry:
+                    try:
+                        import server                      # its process names, cached
+                        self.local, self.error = gpumon.LocalGpus(server.ProcessNames().get), ""
+                    except (OSError, AttributeError, ImportError) as exc:
+                        self.error, self.retry = str(exc) or "This PC's GPU figures can't be read.", began + 30
+                adapters = []
+                if self.local is not None:
+                    try:
+                        adapters = self.local.sample()
+                    except OSError as exc:
+                        self.error = str(exc)
+                self.mon.publish_gpu("local", adapters, "" if adapters else self.error or "No GPU was found.")
+            self._stop.wait(max(0.05, self.EVERY - (time.monotonic() - began)))
+
+
 class PerfMonitor:
     def __init__(self, hub, mode: str, settings) -> None:
         self.hub, self.mode, self.settings = hub, mode, settings
@@ -1692,6 +1815,7 @@ class PerfMonitor:
         self.procio_for: tuple[str, float] | None = None   # (machine, when asked): whose processes' disk I/O to send
         self.numbers = False                               # the others are shown as numbers only
         self.remote_scans = RemoteScans(hub)
+        self.gpus = GpuWatch(self)
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._pending: dict[str, list] = {}
@@ -1758,6 +1882,17 @@ class PerfMonitor:
         per = "all" if "*" in disks else "disk"
         self.hub.publish(json.dumps({"m": mid, "t": round(now(), 3), "disks": disks, "per": per, "e": error},
                                     separators=(",", ":")), "procio")
+
+    def wants_gpu(self, mid: str) -> bool:
+        """Whether a machine's GPU figures should be sent: while its GPU page shows."""
+        if mid == "local":
+            return self.focus is None and self.local_page == "gpu"
+        return mid == self.focus and self.page == "gpu"
+
+    def publish_gpu(self, mid: str, adapters: list, error: str = "") -> None:
+        """A machine's GPUs now (gpumon's readings), or why there are none."""
+        self.hub.publish(json.dumps({"m": mid, "t": round(now(), 3), "a": adapters, "e": error},
+                                    separators=(",", ":"), default=str), "gpu")
 
     def wants_echo(self, mid: str) -> bool:
         """Whether a machine's adapters' gateways should be pinged: while its Network page shows."""
@@ -1852,9 +1987,11 @@ class PerfMonitor:
 
     def start(self) -> None:
         threading.Thread(target=self._run, name="perf", daemon=True).start()
+        self.gpus.start()
 
     def stop(self) -> None:
         self._stop.set()
+        self.gpus.stop()
         self.remote_scans.stop()
         for r in self.remotes:
             r.stop()
@@ -1963,6 +2100,7 @@ class DemoAgent:
         m.ports, m.dynamic = m.os != "macos", [32768, 60999] if m.os == "linux" else [49152, 65535]
         if m.os == "macos":
             m.ports_note = "OmniTOP doesn't show a Mac's ports yet: its agent can't watch the network there."
+            m.gpu = {"can": False, "note": "OmniTOP doesn't read a Mac's GPU yet."}
         m.ports_nets = m.procio = True
         self.ports_net = None                              # the adapter its Ports page shows
         self.procs = DemoProcs(mon, m.id, m.os != "windows", mac=m.os == "macos")

@@ -58,7 +58,7 @@ function rCard(id) {
   el.className = 'rcard';
   el.dataset.id = id;
   el.innerHTML = '<button type="button" class="rwho"><span class="ric"></span><span class="rname"><span class="rn"></span><span class="rip"></span></span>' +
-    '<span class="rsub"></span><span class="rscan" hidden></span><span class="rupd" hidden></span></button>' +
+    '<span class="rsub"></span><span class="rscan" hidden></span><span class="rtel" hidden></span><span class="rupd" hidden></span></button>' +
     '<div class="rgraphs"><canvas></canvas></div>' +
     '<span class="rnum"><span>CPU</span><b class="rcpu">–</b></span><span class="rnum"><span>Disk</span><b class="rdisk">–</b></span>' +
     '<div class="redit"><button type="button" data-do="up" title="Move up" aria-label="Move up">▲</button>' +
@@ -310,6 +310,7 @@ rList.addEventListener('click', ev => {
   const card = ev.target.closest('.rcard');
   if (!card) return;
   if (ev.target.closest('.rscan')) { scanNoteDismiss(card.dataset.id); return; }   // its port scan note, not the machine
+  if (ev.target.closest('.rtel')) { telNoteDismiss(card.dataset.id); return; }      // its telnet note
   if (ev.target.closest('.rupd')) { rOpen(card.dataset.id, true); return; }         // its older agent: the form, to update it
   const id = card.dataset.id, b = ev.target.closest('[data-do]');
   if (ev.target.closest('.rwho') || rLook === 'numbers' && !b) go({ top: 'remote', machine: id, page: 'overview' });

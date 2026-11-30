@@ -1,13 +1,13 @@
 'use strict';
 
 // ---------------------------------------------------------------------------
-// The pages of one machine, this PC or a remote one: Overview, CPU, Disk and
-// Network, drawn on one canvas. (Memory is memory.js's, Ports app.js's.) Uses
-// perf.js's graphs, disk.js's panels, memory.js's bar, and viewMachine() and activeTab.
+// The pages of one machine, this PC or a remote one: Overview, CPU, Disk, Network
+// and GPU, drawn on one canvas. (Memory is memory.js's, Ports app.js's.) Uses
+// perf.js's graphs, disk.js's panels, gpu.js's page, memory.js's bar, and viewMachine() and activeTab.
 // Every top-level name here starts with v or V, so none can clash with the
 // other scripts (they all share one global scope).
 // ---------------------------------------------------------------------------
-const VPAGES = ['overview', 'cpu', 'disk', 'network'];
+const VPAGES = ['overview', 'cpu', 'disk', 'network', 'gpu'];
 const vstage = $('vstage'), vtip = $('vtip'), vS = makeSurface($('vcv'));
 const V = { margin: 16, top: 30, gap: 16, title: 26, strip: 96, stripMin: 64, foot: 24,
   netRow: 148, netGap: 12, netCol: 28, barsGap: 18 };   // the Network page: each adapter's graph, then its bars
@@ -41,6 +41,8 @@ function vDraw() {
     cols = vColumns(n, inner);
     rows = Math.ceil(n / cols);
     h = Math.max(view, V.top + rows * V.netRow + (rows - 1) * V.netGap + V.margin);
+  } else if (info && activeTab === 'gpu') {
+    h = Math.max(view, V.top + gpHeight(s, inner) + V.margin);
   } else if (info && activeTab === 'overview') {
     h = Math.max(view, V.top + V.title + 2 * V.gap + MEMBAR_FULL + Math.max(150, info.nets.length * V.stripMin) + V.margin);
   }
@@ -52,7 +54,7 @@ function vDraw() {
   }
   if (!pLive(s)) pctx.globalAlpha = pAlpha = pDim = 0.4;
   const local = info.id === 'local', source = pp.meta && pp.meta.source === 'utility' ? 'Processor utility' : 'CPU time';
-  const cpuText = local && activeTab !== 'disk' && activeTab !== 'network' ? source : '';
+  const cpuText = local && activeTab !== 'disk' && activeTab !== 'network' && activeTab !== 'gpu' ? source : '';
   drawTopBar(x, right, 20, span, cpuText, ...vNote(info));
   if (activeTab === 'overview') vOverview(s, { x, y: V.top, w: inner, h: h - V.top - V.margin }, span);
   else if (activeTab === 'cpu') {
@@ -63,6 +65,8 @@ function vDraw() {
     if (info.disks.length) dkPage(s, { x, y: V.top, w: inner }, span, lay, detailed);
     else drawStrips(s, 'disk', { x, y: V.top, w: inner, h: 120 }, span);
     if (vSilent(info)) pText(vSilent(info), x, h - 10, 12, T.muted, 400, 'left', inner);
+  } else if (activeTab === 'gpu') {
+    gpPage(s, { x, y: V.top, w: inner }, span);
   } else {
     const room = h - V.top - V.margin;
     const most = rows * 260 + (rows - 1) * V.netGap;   // a lone strip needn't be taller than this

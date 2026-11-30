@@ -5,9 +5,9 @@ are doing: CPU, memory, network, disks and graphics card, live, plus a map of th
 PC's network traffic port by port.
 
 - **Local** shows this PC: [Overview, CPU, Disk, Network](#overview-cpu-disk-and-network),
-  [Memory](#memory) and [Ports](#ports).
+  [Memory](#memory), [GPU](#gpu) and [Ports](#ports).
 - **Remote** lists the [other machines](#remote-machines) you watch. Click one's icon
-  for its own Overview, CPU, Disk, Network and Memory.
+  for its own Overview, CPU, Disk, Network, Memory, GPU and Ports.
 
 The app opens on this PC's overview. **Esc**, or the logo, goes back there from any
 page of this PC or of a remote machine. The version is at the top right, and in the
@@ -277,9 +277,32 @@ Agents before 2.3 send every adapter's together.
 - Traffic is sampled 20 times a second by default. **Samples** changes that to 10, 5,
   2 or 1 a second (this PC only: remote machines send 5 a second). Each bar shows the average over about the last half second, or
   over one sample at 2 or 1 a second.
-- The **Busiest ports** list updates once a second. Click a port there to pin it:
-  pinned ports stay at the top of the list and are outlined on the grid until you
-  click them again. You can pin as many as you like.
+- The **Busiest ports** list updates once a second; **Update every** above it slows
+  that to 2, 3, 4 or 5 seconds, so the rows stay still long enough to click one (the
+  choice is remembered). Click a port there to pin it: pinned ports stay at the top of
+  the list and are outlined on the grid until you click them again. You can pin as many
+  as you like.
+- **Pinned to start with**, on every machine's Ports page each time OmniTOP starts:
+  22 (SSH), 80 (HTTP) and 443 (HTTPS). These and other common ports say in their row
+  what their traffic usually is:
+
+  | Port | | Usually |
+  |---|---|---|
+  | 22 | SSH | Secure remote shell, SFTP and SCP file copies |
+  | 80 | HTTP | Web pages and downloads, unencrypted |
+  | 135 | MS RPC | Windows RPC endpoint mapper: DCOM, WMI, remote management |
+  | 137 | NetBIOS name | Windows computer names on the local network |
+  | 138 | NetBIOS datagram | Network browsing and announcements |
+  | 139 | NetBIOS session | Older Windows file and printer sharing (SMB over NetBIOS) |
+  | 443 | HTTPS | Encrypted web, and QUIC over UDP |
+  | 445 | SMB | Windows file and printer sharing |
+  | 3389 | RDP | Remote Desktop |
+  | 5900 | VNC | Remote desktop (VNC) |
+  | 5985 | WinRM | PowerShell remoting and remote management over HTTP |
+  | 5986 | WinRM HTTPS | PowerShell remoting and remote management over HTTPS |
+
+  Pointing at one of them on the grid says the same. The grid labels the ones with
+  traffic. Unpin any you don't want; they're pinned again at the next start.
 - Rest the pointer on a pinned port for 2 seconds to open a bubble about the
   processes using it:
   - each process's name, description, path, PID, user, memory and start time
@@ -329,10 +352,20 @@ Agents before 2.3 send every adapter's together.
   A scan is over once no probe has come for about 3 seconds, or 30 if several
   machines are making it, or up to 2 minutes for a slow one. If it starts again
   after that, it's a new scan with its own alert. Dismiss an alert with **×**.
-- Scroll the mouse wheel over the grid to zoom in and out around the pointer, and
-  drag with the left button to move around. **Reset view** goes back to the start.
+- **Telnet.** Any traffic on port 23, at either end, or a connection accepted there,
+  raises a **Telnet in use** alert: telnet sends everything, passwords included, as
+  plain text. It says whether the machine's own telnet server is in use or it's using
+  another's, with whom and which program, and how much. Port 23 goes to the top of the
+  list in red while there's traffic, and the tabs throb as for a scan. A remote
+  machine's card says telnet was used there until you click that note. It's watched
+  all the time on this PC; on a remote machine, connections accepted on port 23 always
+  count, and traffic counts while its Ports page shows. A connection refused on port 23
+  is a probe like any other: that's for the scan alerts.
+- **Mouse:** roll the wheel (the middle button) over the grid to zoom in and out around
+  the pointer, and hold the wheel down and drag to move around; dragging with the left
+  button moves it too. A line under the grid says so. **Reset view** goes back to the start.
 - The sample rate and the Hide own traffic setting are remembered between runs.
-- Each machine has its own pinned ports while the app runs.
+- Each machine has its own pinned ports while the app runs, starting with the ones above.
 
 ## Memory
 
@@ -376,9 +409,6 @@ Agents before 2.3 send every adapter's together.
     as debuggers print them (``00000001`a2b3c000`` works), and says what its page
     holds: the list it's on, what it's used for, its priority, and for process memory
     the virtual address it's mapped at. **Esc** in the box clears it.
-- **GPU memory**: the graphics card's own memory as one bar, split by the apps using
-  it, memory not owned by one app, and free. A machine without a graphics card that has
-  its own memory shows nothing about one.
 - Hover anything for details: what each kind of memory is, the standby priorities,
   how much of the paged pool is in the page file, what "other kernel memory" holds,
   the page files, each program, each module, and each address slice's use.
@@ -387,16 +417,13 @@ Agents before 2.3 send every adapter's together.
   second. **Up** and **Down** change it too. It's remembered between runs. The bars and charts follow every
   sample; the numbers and lists redraw at most 4 times a second, so they stay
   readable.
-- **Utilization**: GPU 3D and CPU over the last 60 seconds, like Task Manager.
+- **CPU**: over the last 60 seconds. (The GPU has a tab of its own.)
 - **Committed memory**: over the last 60 seconds. This is the memory Windows has
   promised to programs, kept in RAM or the page file. It's drawn against memory in
   use and, as a dashed line, the commit limit (RAM plus page file). When committed
   memory reaches the limit, programs can't get more memory until something closes
   or the page file grows. Hover the **Committed** number in the header for the peak
   since Windows started.
-- Below the charts are the GPU's other engines (copy, compute, video decode and
-  encode), and the apps using the most GPU memory. "Not owned by one app" is the
-  driver's memory and memory that apps share with each other.
 - The finer split of memory in use and the physical address map need
   administrator rights, which live mode already has. Without them, the bar splits
   memory in use into programs, compressed, file cache, the pools and drivers, and
@@ -407,6 +434,56 @@ Agents before 2.3 send every adapter's together.
   and free, with swap in place of committed memory. They show programs, but not modules
   or addresses, which only root can read. Graphics cards are NVIDIA's (from `nvidia-smi`)
   and AMD's.
+
+## GPU
+
+The **GPU** tab, between Memory and Ports, has a section for each graphics card of the
+machine shown, with every figure OmniTOP can read from it. At the top: its name, maker,
+memory, driver, PCIe link and performance state, whether something is holding its
+clocks back (power, heat), and its load as a big number.
+
+Then a graph over time of each kind of figure it has, on the same time axis as the
+other pages, with 3-second averages by their names (point at a graph for the figures
+at that moment):
+
+- **Engines**: each kind of engine's utilization: 3D, compute, copy, video decode and
+  encode, video processing. With many lines, the busiest ones' numbers show.
+- **Load**: the GPU's own measure of how busy it is, and its memory controller's.
+- **Memory**: dedicated memory in use, against the card's size, and shared memory.
+- **Temperature**, with a dashed line where it starts holding itself back.
+- **Power** in watts against its limit, or as a share of the most it draws.
+- **Clocks**: graphics, SM and video; and the **memory clock**.
+- **Fan**: as a share of its speed, or in rpm.
+- **PCIe**: what it receives and sends over the bus.
+- **Encoder and decoder**: how busy its video encoder and decoder are.
+- **Voltage** and **memory bandwidth**, where the driver says.
+
+Below the graphs: its **processes** (each one's busiest engine and its share of it,
+and its dedicated and shared memory), **every reading now** in words (temperature
+limits, power limit, each clock against its maximum, fan speed, PCIe link against its
+best, encoder sessions and frame rate, why clocks are held back), and each **engine**
+on its own, with its clock where the driver gives one.
+
+Where the figures come from:
+
+- **This PC**: the performance counters Task Manager reads (each engine's utilization,
+  overall and by process; dedicated, shared and committed memory, overall and by
+  process); D3DKMT, also Task Manager's (names, memory sizes, driver; and, from drivers
+  that report them, temperature and its limits, fan speed, power as a share of the most
+  it draws, memory clock, each engine's clock and voltage); and for NVIDIA cards, NVIDIA's
+  own library that comes with its driver, NVML (power in watts and its limit, every
+  clock and its maximum, GPU and memory controller load, encoder and decoder load and
+  sessions, fan, PCIe traffic and link, performance state, why clocks are held back,
+  temperature limits). No administrator rights are needed. It's read once a second
+  while the GPU tab shows, and not at all otherwise.
+- **Remote Windows PCs**: their agents' performance counters, so engines, memory and
+  processes (named by their PID). Agents from 2.1 on can do this.
+- **Remote Linux machines**: NVIDIA cards through `nvidia-smi` (load, memory, temperature,
+  power, clocks, fan, PCIe link, encoder and decoder, performance state, why clocks are
+  held back, and the processes using it for compute); AMD cards from their files under
+  `/sys` (load, memory controller load, memory, temperatures, power and its cap, fan,
+  clocks, voltage, PCIe link); Intel's from theirs (clocks). Agents from 2.1 on can do this.
+- **Macs** aren't read yet.
 
 ## Run it
 
@@ -499,8 +576,8 @@ at both ports, **Local** only at 52814, and **Remote** only at 443.
   instead of ignoring them. On loopback they're reported as dropped all the same;
   that hasn't been tested with another machine.
 
-`sysmon.py` samples memory, the GPU and the CPU at the rate chosen on the Memory page
-and sends the result on the same stream.
+`sysmon.py` samples memory and the CPU at the rate chosen on the Memory page and sends
+the result on the same stream. `gpumon.py` reads the GPU tab's figures (see GPU above).
 
 - **System memory totals**: modified, standby (by priority), free, the pools and
   driver memory come from the `Memory` performance counters Resource Monitor reads.
@@ -532,9 +609,6 @@ and sends the result on the same stream.
   from the part number when it's a known one, since the firmware often names the
   DRAM maker or gives a JEDEC code instead. Serial numbers are shown as the firmware
   gives them; they stay on this PC like everything else here.
-- **GPU**: its memory size comes from D3DKMT. Use and engine utilization come from
-  the performance counters Task Manager reads (`GPU Engine`, `GPU Adapter Memory`,
-  `GPU Process Memory`).
 - **CPU**: from `GetSystemTimes`.
 - **Committed memory**: total, limit and peak come from `GetPerformanceInfo`.
 

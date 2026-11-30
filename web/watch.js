@@ -1,10 +1,10 @@
 'use strict';
 // Ports page extras: the details bubbles for pinned ports, and the
-// port-scan alerts, of this PC and remote machines. Uses app.js: $, esc, ports,
+// port-scan and telnet alerts, of this PC and remote machines. Uses app.js: $, esc, ports,
 // state, svcName, fmtRate, pinned, windowSpan, loadPref, savePref, stage,
 // activeTab, fitAround, portsOf, listListeners, scanListeners, tabListeners,
 // portsListeners; and later scripts' pm, rCards, nav and viewMachine.
-// Every top-level name here starts with bub or scan, so none can clash with
+// Every top-level name here starts with bub, scan or tel, so none can clash with
 // the other scripts (they all share one global scope).
 
 // ---------------------------------------------------------------------------
@@ -264,7 +264,7 @@ scanListeners.push(scanTake);
 portsListeners.push(id => {   // another machine's page: its own bubbles and alerts
   for (const p of [...bubOpenNow.keys()]) bubClose(p);
   scanUnseen.delete(id);
-  scanFitDue = [...scanKnown.values()].some(s => s.m === id && !s.ended);
+  scanFitDue = [...scanKnown.values()].some(s => s.m === id && !s.ended) || telLive(id);
   scanRender();
 });
 
@@ -281,7 +281,7 @@ const scanLive = id => [...scanKnown.values()].some(s => s.m === id && !s.ended)
 function scanMarkTab() {
   const shown = typeof viewMachine === 'function' ? viewMachine() : 'local';
   const top = typeof nav !== 'undefined' ? nav.top : 'local';
-  scanTab.classList.toggle('alarm', scanLive(shown) || scanUnseen.has(shown));
+  scanTab.classList.toggle('alarm', scanLive(shown) || telLive(shown) || scanUnseen.has(shown));
   scanTop.classList.toggle('alarm', top !== 'local' && scanUnseen.has('local'));
   const remote = [...scanUnseen].filter(id => id !== 'local' && !(top === 'remote' && id === shown));
   scanRemoteTop.classList.toggle('alarm', remote.length > 0 && !(top === 'remote' && !nav.machine));
@@ -289,8 +289,20 @@ function scanMarkTab() {
     for (const [id, c] of rCards) {
       const note = scanNotes.get(id), live = note && scanLive(id) && !scanKnown.get(note.key)?.ended;
       const el = c.el.querySelector('.rscan');
-      c.el.classList.toggle('scanned', !!note);
-      c.el.classList.toggle('scan-live', !!live);
+      const tnote = telNotes.get(id), tlive = tnote && telKnown.has(tnote.key) && !telKnown.get(tnote.key).ended;
+      const tel = c.el.querySelector('.rtel');
+      c.el.classList.toggle('scanned', !!note || !!tnote);
+      c.el.classList.toggle('scan-live', !!live || !!tlive);
+      if (tel) {
+        tel.hidden = !tnote;
+        if (tnote) {
+          const text = tlive ? 'Telnet in use' : `Telnet used ${bubWhen(tnote.at).replace(/\s/g, '\u00a0')}`;
+          if (tel.textContent !== text) tel.textContent = text;
+          tel.dataset.short = tlive ? 'Telnet' : `Telnet ${bubWhen(tnote.at)}`;
+          tel.title = `${tlive ? 'Telnet is in use' : `Telnet was used ${bubWhen(tnote.at)}`} there: it sends passwords as plain text.` +
+            '\nIts Ports page has the details. Click this note to dismiss it.';
+        }
+      }
       el.hidden = !note;
       if (!note) continue;
       const text = live ? 'Port scan under way' :`Port scanned ${bubWhen(note.at).replace(/\s/g, ' ')}`;   // the time on one line
@@ -407,8 +419,9 @@ function scanRender() {
   const show = [...scanKnown.values()]
     .filter(s => s.m === portsOf && (!scanDismissed.has(scanKey(s)) || s.probes > scanDismissed.get(scanKey(s))))
     .sort((a, b) => b.first - a.first);
-  scanBox.innerHTML = show.map(scanCard).join('');
-  stage.classList.toggle('has-alert', show.length > 0);
+  const tels = [...telKnown.values()].filter(v => v.m === portsOf && !telGone.has(telKey(v))).sort((a, b) => b.first - a.first);
+  scanBox.innerHTML = tels.map(telCard).join('') + show.map(scanCard).join('');
+  stage.classList.toggle('has-alert', show.length + tels.length > 0);
   const live = scanLive(portsOf);
   scanLight.classList.toggle('on', live);
   scanLight.setAttribute('aria-pressed', String(live));
@@ -420,6 +433,13 @@ function scanRender() {
 scanBox.addEventListener('click', ev => {
   const x = ev.target.closest('.al-x');
   if (!x) return;
+  const tel = x.closest('.alert').dataset.tel;
+  if (tel) {   // a telnet alert: gone for good
+    telGone.add(tel);
+    telSave();
+    scanRender();
+    return;
+  }
   const id = x.closest('.alert').dataset.id, s = scanKnown.get(id);
   scanDismissed.set(id, s ? s.probes : 0);
   // Keep the newest 50 dismissals, enough to cover what the server still remembers.
@@ -429,3 +449,103 @@ scanBox.addEventListener('click', ev => {
 });
 
 scanLoad();
+
+// ---------------------------------------------------------------------------
+// Telnet alerts
+// ---------------------------------------------------------------------------
+// Any traffic on port 23, at either end, or a connection accepted there, is a telnet
+// session (the server's TelnetWatch): telnet sends everything, passwords included, as
+// plain text. Each session has its own alert on its machine's Ports page, above any
+// scans', and makes the same tabs throb as a scan does. A remote machine's card says
+// telnet was used until that note is clicked (kept across restarts).
+const telKnown = new Map();      // machine|session id -> latest description, with its machine as .m
+const telGone = new Set(Array.isArray(loadPref('telnetGone')) ? loadPref('telnetGone') : []);   // dismissed alerts
+// A remote machine's card's note: machine id -> { key, at (this clock's seconds) } of its latest session.
+const telNotes = new Map(Object.entries(loadPref('telnetNotes') || {}).filter(([, n]) => n && n.key));
+const telNoteGone = new Set(Array.isArray(loadPref('telnetNotesGone')) ? loadPref('telnetNotesGone') : []);
+const telKey = v => `${v.m}|${v.id}`;
+const telLive = id => [...telKnown.values()].some(v => v.m === id && !v.ended);
+
+function telSave() {
+  savePref('telnetGone', [...telGone].slice(-100));
+  savePref('telnetNotes', Object.fromEntries(telNotes));
+  savePref('telnetNotesGone', [...telNoteGone].slice(-100));
+}
+
+function telTake(m) {
+  if (m.now) scanSkew = m.now - Date.now() / 1000;
+  let fresh = false, noted = false;
+  for (const v of m.telnet || []) {
+    v.m = v.m || m.m || 'local';
+    const key = telKey(v);
+    if (!telKnown.has(key) && !v.ended && !telGone.has(key)) {
+      if (scanShowing(v.m)) fresh = true;
+      else scanUnseen.add(v.m);
+    }
+    telKnown.set(key, v);
+    const note = telNotes.get(v.m);
+    if (v.m !== 'local' && !telNoteGone.has(key) && (!note || note.key === key || note.at < v.first - scanSkew)) {
+      telNotes.set(v.m, { key, at: v.first - scanSkew });
+      noted = true;
+    }
+  }
+  if (noted) telSave();
+  scanRender();
+  if (fresh) {
+    scanFitDue = true;
+    requestAnimationFrame(scanFit);
+  }
+}
+telnetListeners.push(telTake);
+
+async function telLoad() {
+  try {
+    telTake(await (await fetch('/api/telnet', { cache: 'no-store' })).json());
+  } catch { /* the stream brings new ones anyway */ }
+}
+
+function telBytes(n) {
+  return n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : n >= 1e3 ? `${(n / 1e3).toFixed(1)} kB` : `${n} bytes`;
+}
+
+function telCard(v) {
+  const here = v.m === 'local' ? 'this PC' : 'this machine', Here = here[0].toUpperCase() + here.slice(1);
+  const what = v.server && v.client ? `Someone is signed in to ${here}'s telnet server, and ${here} uses another machine's`
+    : v.server ? (v.bytes ? `Someone is using ${here}'s telnet server (port 23)` : `${Here} accepted a telnet connection (port 23)`)
+      : `${Here} is signed in to a telnet server elsewhere`;
+  const peers = v.peers.map(p => `<span class="mono">${esc(p[0])}</span>`);
+  const phase = v.ended ? `ended ${scanTime(v.last)}` : 'going on';
+  return `<div class="alert telnet${v.ended ? ' ended' : ''}" data-tel="${esc(telKey(v))}" role="alert">` +
+    `<div class="al-head"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 14.5 13.5h-13z"/><path d="M8 6v3.6M8 11.4v.1"/></svg>` +
+    `<b>Telnet in use</b><span class="al-state">${phase}</span>` +
+    `<button type="button" class="al-x" aria-label="Dismiss" title="Dismiss">✕</button></div>` +
+    `<div class="al-from">${what}${peers.length ? `, with ${peers.slice(0, 6).join(', ')}${peers.length > 6 ? ` and ${peers.length - 6} more` : ''}` : ''}.</div>` +
+    `<div class="al-stats">${v.procs.length ? `${esc(v.procs.join(', '))} · ` : ''}${telBytes(v.bytes)}` +
+    `${v.accepted ? ` · ${v.accepted.toLocaleString()} connection${v.accepted === 1 ? '' : 's'} accepted` : ''}` +
+    ` · since ${scanTime(v.first)}</div>` +
+    `<div class="al-open">Telnet sends everything, passwords included, as plain text that anyone along the way can read. Use SSH instead.</div>` +
+    `</div>`;
+}
+
+// A card's note, clicked: gone until telnet is used there again.
+function telNoteDismiss(id) {
+  const note = telNotes.get(id);
+  if (!note) return;
+  telNoteGone.add(note.key);
+  telNotes.delete(id);
+  scanUnseen.delete(id);
+  telSave();
+  scanMarkTab();
+}
+
+if (typeof perfMetaListeners !== 'undefined') {   // notes of machines no longer watched go too
+  perfMetaListeners.push(meta => {
+    const ids = new Set(meta.machines.map(m => m.id));
+    let gone = false;
+    for (const id of [...telNotes.keys()]) if (!ids.has(id)) { telNotes.delete(id); gone = true; }
+    if (gone) telSave();
+  });
+}
+
+telLoad();
+

@@ -595,7 +595,7 @@ function nearest(ring, t) {
 
 // The graph of a surface under a point on it, or null. Marks the moment there for the crosshair.
 // The moment pointed at, and the graph it's in (by machine and item key), are kept as S.hover.
-const P_NOT_GRAPHS = new Set(['disklabel', 'diskdot', 'diskback', 'netbars']);   // things on the canvas that aren't graphs over time
+const P_NOT_GRAPHS = new Set(['disklabel', 'diskdot', 'diskback', 'netbars', 'gpulist']);   // things on the canvas that aren't graphs over time
 function plotAt(S, mx, my) {
   const p = S.plots.find(q => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + q.h);
   if (p && P_NOT_GRAPHS.has(p.kind)) { S.hover = null; return p; }
@@ -607,6 +607,7 @@ function plotAt(S, mx, my) {
 function plotTip(p, t) {
   if (p.kind === 'disk' && p.ring && p.ring.ch >= 9) return dkTip(p, t);
   if (p.kind === 'diskproc') return dkProcTip(p, t);
+  if (p.kind === 'gpu') return gpTip(p, t);
   const ring = p.kind === 'cpu' ? p.s.cpu : p.ring, k = nearest(ring, t);
   const name = p.s.info.name;
   if (k < 0) return `<div class="head">${esc(p.item ? p.item.name : name)}</div><div class="faint">No samples yet</div>`;

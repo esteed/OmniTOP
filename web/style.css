@@ -279,7 +279,7 @@ button.primary:hover { background: var(--accent-2); }
 .rcard.scanned { border-color: var(--bad); }
 .rcard.scan-live { animation: card-scan 1.2s ease-in-out infinite; }
 @keyframes card-scan { 50% { box-shadow: 0 0 0 2px color-mix(in srgb, var(--bad) 45%, transparent); } }
-.rscan {
+.rscan, .rtel {
   max-width: 100%;
   margin-top: 3px;
   padding: 1px 7px;
@@ -292,9 +292,9 @@ button.primary:hover { background: var(--accent-2); }
   border-radius: 8px;
   cursor: pointer;
 }
-.rscan:hover { background: #ff3b44; }
-.rscan::after { content: "\2715"; margin-left: 5px; font-size: 9px; opacity: 0.85; }
-.rscan[hidden] { display: none; }
+.rscan:hover, .rtel:hover { background: #ff3b44; }
+.rscan::after, .rtel::after { content: "\2715"; margin-left: 5px; font-size: 9px; opacity: 0.85; }
+.rscan[hidden], .rtel[hidden] { display: none; }
 /* A machine whose agent is older than this OmniTOP's: a click opens the form to update it */
 .rupd {
   max-width: 100%;
@@ -316,12 +316,13 @@ button.primary:hover { background: var(--accent-2); }
 .numbers .rupd::before { content: "Update"; font-size: 10px; }
 .compact .rupd { grid-column: 2; justify-self: start; margin-top: 1px; }
 .numbers .rupd { grid-column: 3; margin: 0; }
-.compact .rscan, .numbers .rscan { font-size: 0; white-space: nowrap; }
-.compact .rscan::before { content: attr(data-short); font-size: 10px; }
+.compact .rscan, .numbers .rscan, .compact .rtel, .numbers .rtel { font-size: 0; white-space: nowrap; }
+.compact .rscan::before, .compact .rtel::before { content: attr(data-short); font-size: 10px; }
 .numbers .rscan::before { content: "Scan"; font-size: 10px; }
-.compact .rscan::after, .numbers .rscan::after { font-size: 9px; }
-.compact .rscan { grid-column: 2; justify-self: start; margin-top: 1px; }
-.numbers .rscan { grid-column: 3; margin: 0; }
+.numbers .rtel::before { content: "Telnet"; font-size: 10px; }
+.compact .rscan::after, .numbers .rscan::after, .compact .rtel::after, .numbers .rtel::after { font-size: 9px; }
+.compact .rscan, .compact .rtel { grid-column: 2; justify-self: start; margin-top: 1px; }
+.numbers .rscan, .numbers .rtel { grid-column: 3; margin: 0; }
 .numbers .rcard.down .rscan { grid-column: 4; }
 @media (prefers-reduced-motion: reduce) { .rcard.scan-live { animation: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--bad) 45%, transparent); } }
 /* Agents found on the local networks, to add with a click; and how the looking goes */
@@ -578,6 +579,12 @@ aside {
 .sw.hole { background: transparent; border-style: dashed; }
 .tip .sw { margin-right: 5px; vertical-align: -1px; }
 aside .hint { font-size: 12px; color: var(--muted); margin: -4px 0 10px; }
+.aside-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.aside-head h2 { margin: 0; }
+.aside-head .sel { font-size: 12px; }
+.mouse-hint { color: var(--text-2); }
+.mouse-hint svg { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.2; }
+.mouse-hint svg .wheel { fill: currentColor; stroke: none; }
 
 .tip {
   position: absolute;
@@ -633,10 +640,13 @@ aside .hint { font-size: 12px; color: var(--muted); margin: -4px 0 10px; }
 #top .n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #top .n small { color: var(--muted); margin-left: 6px; font-size: 11px; }
 #top .r { font-variant-numeric: tabular-nums; color: var(--text-2); }
+#top .d { grid-column: 2 / -1; font-size: 11px; line-height: 1.3; color: var(--muted); }   /* what the port is usually for */
 #top .m { grid-column: 1 / -1; display: flex; height: 3px; margin-top: 5px; background: var(--sel); border-radius: 2px; }
 #top .m i { display: block; height: 100%; border-radius: 2px; }
 #top .m i.own { background: #fff; box-shadow: inset 0 0 0 1px var(--border-strong); }
 #top li.jump .r::before { content: "↑ "; color: var(--flash); font-weight: 700; }
+#top li.alarm { box-shadow: inset 0 0 0 1px var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); }
+#top li.alarm .n { color: var(--bad); font-weight: 600; }
 
 /* Details bubbles for pinned ports: side by side over the grid, the first
    next to the list, up to four (two rows when the window is narrow) */

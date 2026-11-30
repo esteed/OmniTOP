@@ -5,6 +5,8 @@
   services a svchost runs) and their connections on it. Everything here is
   what netstat and Task Manager show any user, so the elevated capture process
   doesn't hand anything more private (such as command lines) to the window.
+- TelnetWatch flags telnet: any traffic on port 23, and connections accepted
+  there, since telnet sends passwords and all as plain text.
 - ScanWatch finds port scans: one machine, or several together, working
   through this machine's ports. Capture reports each probe (a packet Windows
   dropped because nothing listens on that port or the firewall blocks it, or
@@ -727,6 +729,7 @@ class ScanWatch:
         """live: read this machine's addresses and connections, to recognize what isn't a probe."""
         self.hub = hub
         self.live = live
+        self.telnet: TelnetWatch | None = None          # told of connections accepted on port 23
         self._own: dict[tuple[str, int], float] = {}   # (remote address, local port) of own connections -> last seen
         self._ends: dict[tuple[str, int], float] = {}  # (remote address, remote port) this machine connected to
         self._own_udp: dict[int, float] = {}           # local port -> when UDP was last sent from it
@@ -751,6 +754,8 @@ class ScanWatch:
         """Something came to a port; kind is "closed" (dropped) or "open" (accepted). t: when, if not now."""
         if not lport:
             return
+        if lport == TELNET and kind == "open" and proto == TCP and self.telnet is not None:
+            self.telnet.accepted(remote, t)
         with self._lock:
             if len(self._pending) < self.MAX_PENDING:
                 self._pending.append((time.time() if t is None else t, remote, lport, proto, kind, rport, local))
@@ -1100,6 +1105,151 @@ class ScanWatch:
         if scans:
             self.hub.publish(json.dumps({"scans": scans, "now": round(time.time(), 1)},
                                         separators=(",", ":")), "scan")
+
+
+# ---------------------------------------------------------------------------
+# Telnet
+# ---------------------------------------------------------------------------
+TELNET = 23
+
+
+def telnet_peers() -> list[tuple[str, str]]:
+    """The other ends of this machine's telnet connections now: (address, "server" if it's this
+    machine's telnet server they use, "client" if it's using theirs)."""
+    out = []
+    for c in connections():
+        if c["proto"] != TCP or c["state"] == LISTEN or not c["rip"]:
+            continue
+        if c["lport"] == TELNET:
+            out.append((c["rip"], "server"))
+        elif c["rport"] == TELNET:
+            out.append((c["rip"], "client"))
+    return out
+
+
+class TelnetWatch:
+    """Telnet on one machine: any traffic on port 23, at either end, and connections accepted there.
+
+    Telnet sends everything, passwords included, as plain text, so any of it is worth an alert.
+    A session lasts while there's telnet traffic and ends after QUIET seconds without any; ended
+    ones are kept for KEEP. traffic() takes each sample's bytes on port 23: where it was this
+    machine's port (someone uses its telnet server) and where it was the other end's (it uses
+    someone else's). accepted() takes a connection to its port 23, from the scan watch's probes,
+    with where it came from. peers(), if given, lists the other ends of its telnet connections now
+    (telnet_peers). Changes are published as "telnet" events, {"telnet": [views], "now"}; for a
+    remote machine a TaggedHub adds which.
+    """
+
+    QUIET = 120.0         # an idle telnet session can sit quiet a while
+    KEEP = 3 * 3600.0
+    EVERY = 2.0          # seconds between updates of a session that goes on
+    LOOK = 5.0           # seconds between looks at who's at the other end
+    MAX_PEERS = 16
+
+    def __init__(self, hub, peers=None) -> None:
+        self.hub, self.peers = hub, peers
+        self._lock = threading.Lock()
+        self._sessions: dict[str, dict] = {}
+        self._now: dict | None = None      # the session going on
+        self._due = False                  # a change not yet published
+        self._said = self._looked = 0.0
+        self._looking = False
+
+    def _session(self, now: float) -> tuple[dict, bool]:
+        s = self._now
+        if s is not None and not s["ended"]:
+            return s, False
+        sid = "%d" % int(now * 1000)       # unique across restarts too, as the view keys dismissals by it
+        s = self._now = self._sessions[sid] = {"id": sid, "first": now, "last": now, "ended": False, "bytes": 0,
+                                               "server": False, "client": False, "accepted": 0,
+                                               "peers": {}, "procs": []}
+        return s, True
+
+    def traffic(self, served: int, used: int, process: str = "", now: float | None = None) -> None:
+        if served <= 0 and used <= 0:
+            return
+        now = time.time() if now is None else now
+        with self._lock:
+            s, new = self._session(now)
+            s["last"] = max(s["last"], now)
+            s["bytes"] += max(0, served) + max(0, used)
+            s["server"] = s["server"] or served > 0
+            s["client"] = s["client"] or used > 0
+            if process and process not in s["procs"] and len(s["procs"]) < 4:
+                s["procs"].append(process[:64])
+            self._due = True
+        self._after(now, new)
+
+    def accepted(self, remote: str, t: float | None = None) -> None:
+        now = time.time() if t is None else t
+        with self._lock:
+            s, new = self._session(now)
+            s["last"] = max(s["last"], now)
+            s["accepted"] += 1
+            s["server"] = True
+            if remote and len(s["peers"]) < self.MAX_PEERS:
+                s["peers"].setdefault(remote, "server")
+            self._due = True
+        self._after(now, new)
+
+    def _after(self, now: float, new: bool) -> None:
+        if self.peers is not None and not self._looking and (new or time.monotonic() - self._looked >= self.LOOK):
+            self._looking = True
+            self._looked = time.monotonic()
+            threading.Thread(target=self._look, name="telnet-peers", daemon=True).start()
+        if new:
+            self._publish()
+
+    def _look(self) -> None:
+        try:
+            found = self.peers()
+        except Exception:                  # who's there is a nicety; the alert stands without it
+            found = []
+        finally:
+            self._looking = False
+        with self._lock:
+            s = self._now
+            if s is None or s["ended"]:
+                return
+            for ip, role in found:
+                if ip not in s["peers"] and len(s["peers"]) < self.MAX_PEERS:
+                    s["peers"][ip] = role
+                    self._due = True
+
+    def beat(self, now: float | None = None) -> None:
+        """Ends a quiet session, forgets old ones, and publishes what changed (at most every EVERY s)."""
+        now = time.time() if now is None else now
+        with self._lock:
+            s = self._now
+            if s is not None and not s["ended"] and now - s["last"] > self.QUIET:
+                s["ended"] = True
+                self._due = True
+                ended = True
+            else:
+                ended = False
+            for sid in [k for k, v in self._sessions.items() if v["ended"] and now - v["last"] > self.KEEP]:
+                del self._sessions[sid]
+            due = self._due and (ended or time.monotonic() - self._said >= self.EVERY)
+        if due:
+            self._publish()
+
+    @staticmethod
+    def _view(s: dict) -> dict:
+        return {"id": s["id"], "first": round(s["first"], 1), "last": round(s["last"], 1), "ended": s["ended"],
+                "bytes": s["bytes"], "server": s["server"], "client": s["client"], "accepted": s["accepted"],
+                "peers": [[ip, role] for ip, role in s["peers"].items()], "procs": list(s["procs"])}
+
+    def views(self) -> list[dict]:
+        with self._lock:
+            return [self._view(s) for s in self._sessions.values()]
+
+    def _publish(self) -> None:
+        with self._lock:
+            self._due = False
+            self._said = time.monotonic()
+            found = [self._view(s) for s in self._sessions.values()]
+        if found:
+            self.hub.publish(json.dumps({"telnet": found, "now": round(time.time(), 1)}, separators=(",", ":")), "telnet")
 
 
 class ProbeFilter(ScanWatch):

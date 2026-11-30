@@ -13,7 +13,26 @@ const HI_COLS = 256, HI_ROWS = 252;   // 1025–65535 field: 2 px cells
 const MIN_RATE = 100;                 // bits/s at the floor of the log scale
 const RATE_WINDOW = 0.5;              // seconds of samples averaged into each rate
 const STATS_SECONDS = 0.25;           // the header numbers redraw 4 times a second
-const LIST_SECONDS = 1;               // the busiest-ports list redraws once a second
+const LIST_SECONDS = [1, 2, 3, 4, 5];  // how often the busiest-ports list can redraw (its menu), seconds
+// Pinned to start with, on every machine's Ports page: SSH and the web.
+const DEFAULT_PINS = [22, 80, 443];
+// What the traffic on some common ports usually is: [short name, what it's for].
+const PORT_NOTES = {
+  22: ['SSH', 'Secure remote shell, SFTP and SCP file copies'],
+  23: ['Telnet', 'Remote shell with no encryption: passwords go as plain text'],
+  80: ['HTTP', 'Web pages and downloads, unencrypted'],
+  135: ['MS RPC', 'Windows RPC endpoint mapper: DCOM, WMI, remote management'],
+  137: ['NetBIOS name', 'Windows computer names on the local network'],
+  138: ['NetBIOS datagram', 'Network browsing and announcements'],
+  139: ['NetBIOS session', 'Older Windows file and printer sharing (SMB over NetBIOS)'],
+  443: ['HTTPS', 'Encrypted web, and QUIC over UDP'],
+  445: ['SMB', 'Windows file and printer sharing'],
+  3389: ['RDP', 'Remote Desktop'],
+  5900: ['VNC', 'Remote desktop (VNC)'],
+  5985: ['WinRM', 'PowerShell remoting and remote management over HTTP'],
+  5986: ['WinRM HTTPS', 'PowerShell remoting and remote management over HTTPS'],
+};
+const TELNET = 23;
 const RATES = [20, 10, 5, 2, 1];      // samples a second the server can be set to
 const MAX_ZOOM = 16;
 const LEGEND_MIN = 34;                // room left under the scene for a one-line legend
@@ -28,12 +47,13 @@ const JUMP = { tau: 30, tauHot: 300, ratio: 4, clear: 2.5, floor: 2e6, share: 0.
 
 let tick = 0.05;                      // seconds between samples (the server says)
 let windowTicks = 10, statsEvery = 5, listEvery = 20;
+let listSeconds = 1;                  // how often the busiest-ports list redraws (its menu)
 let statsIn = 0, listIn = 0;          // samples until the next redraw of each
 let rateRestored = false;
 
 const state = {
   side: 'both', proto: 'all', max: 1e9, paused: false, hideOwn: false,
-  mode: null, connected: false, services: {}, hover: null, pins: [], mouse: null,
+  mode: null, connected: false, services: {}, hover: null, pins: [...DEFAULT_PINS], mouse: null,
   focus: null,                        // port whose details bubble the pointer is on
   dyn: { start: 49152, end: 65535 },  // the ephemeral port range of the machine shown
   os: 'windows',                      // and its system
@@ -51,9 +71,10 @@ const $ = id => document.getElementById(id);
 const stage = $('stage'), cv = $('cv'), ctx = cv.getContext('2d'), tip = $('tip');
 const sysListeners = [];              // memory.js: called with each memory/GPU sample
 const rmemListeners = [];             // memory.js: and with each remote machine's
-const perfListeners = { perf: [], perfmeta: [], lat: [], found: [], procio: [] };   // perf.js; found: remote.js; procio: disk.js
+const perfListeners = { perf: [], perfmeta: [], lat: [], found: [], procio: [], gpu: [] };   // perf.js; found: remote.js; procio: disk.js; gpu: gpu.js
 const listListeners = [];             // watch.js: called after the busiest-ports list redraws
 const scanListeners = [];             // watch.js: called with each port scan update
+const telnetListeners = [];           // watch.js: called with each telnet update
 const tabListeners = [];              // watch.js: called with the tab's name when one is opened
 const probeLit = new Map();           // port -> when (s, page clock) its scan-probe light goes out
 const procJump = new Map();           // process name -> { avg, hot, seen } for traffic jumps
@@ -226,7 +247,7 @@ function setTick(t) {
   tick = t;
   windowTicks = Math.max(1, Math.round(RATE_WINDOW / t));
   statsEvery = Math.max(1, Math.round(STATS_SECONDS / t));
-  listEvery = Math.max(1, Math.round(LIST_SECONDS / t));
+  listEvery = Math.max(1, Math.round(listSeconds / t));
   statsIn = Math.min(statsIn, statsEvery);
   listIn = Math.min(listIn, listEvery);
   $('ctl-rate').value = String(Math.round(1 / t));
@@ -610,8 +631,8 @@ function layout() {
 
 let drag = null;
 cv.addEventListener('mousedown', ev => {
-  if (ev.button !== 0) return;
-  ev.preventDefault();
+  if (ev.button !== 0 && ev.button !== 1) return;   // left or middle (the wheel)
+  ev.preventDefault();                               // the middle one's autoscroll too
   drag = { x: ev.clientX, y: ev.clientY, ox: offX, oy: offY };
   cv.classList.add('dragging');
   state.hover = null;
@@ -630,6 +651,7 @@ window.addEventListener('mouseup', () => {
   drag = null;
   cv.classList.remove('dragging');
 });
+cv.addEventListener('auxclick', ev => { if (ev.button === 1) ev.preventDefault(); });   // no paste or new tab
 cv.addEventListener('wheel', ev => {
   ev.preventDefault();
   const r = cv.getBoundingClientRect();
@@ -659,7 +681,7 @@ function drawLabels(g, bars) {
   }
   for (const p of state.pins) {
     const e = ports.get(p);
-    if (e && !chosen.some(b => b.p === p)) chosen.push({ p, e });
+    if (e && (e.rate > 0 || !DEFAULT_PINS.includes(p)) && !chosen.some(b => b.p === p)) chosen.push({ p, e });
   }
   const placed = [], hh = 18 / K;
   for (const b of chosen) {
@@ -819,7 +841,9 @@ function showTip() {
   const e = ports.get(p);
   const name = svcName(p);
   const span = windowSpan(), r = b => fmtRate(b * 8 / span);
-  let html = `<div class="head"><span class="port">${p}</span>${name ? ' · ' + esc(name) : ''}</div>`;
+  const note = PORT_NOTES[p];
+  let html = `<div class="head"><span class="port">${p}</span>${note ? ' · ' + esc(note[0]) : name ? ' · ' + esc(name) : ''}</div>`;
+  if (note) html += `<div class="desc">${esc(note[1])}</div>`;
   if (e && e.rate > 0) {
     let tcp = 0, udp = 0, loc = 0, rem = 0;
     for (const s of e.hist) {
@@ -894,19 +918,22 @@ function listRow(p, e) {
   const t = norm(rate), tb = e && e.base > 0 ? Math.min(t, norm(e.base)) : 0;
   const who = e && e.proc ? e.proc : e && e.base <= 0 && e.own > 0 ? (portsOf === 'local' ? 'this app' : 'its agent') : '';
   const ownBar = t - tb > 0.001 ? `<i class="own" style="width:${((t - tb) * 100).toFixed(1)}%"></i>` : '';
-  const cls = [pinned(p) ? 'pin' : '', e && flashing(e) ? 'jump' : ''].join(' ').trim();
-  return `<li data-port="${p}" class="${cls}">` +
+  const note = PORT_NOTES[p];
+  const cls = [pinned(p) ? 'pin' : '', e && flashing(e) ? 'jump' : '', p === TELNET && rate > 0 ? 'alarm' : ''].join(' ').trim();
+  return `<li data-port="${p}" class="${cls}"${note ? ` title="${esc(`${p} ${note[0]}: ${note[1]}`)}"` : ''}>` +
     `<span class="p">${p}</span>` +
-    `<span class="n">${esc(svcName(p) || '—')}${who ? `<small>${esc(who)}</small>` : ''}</span>` +
+    `<span class="n">${esc((note && note[0]) || svcName(p) || '—')}${who ? `<small>${esc(who)}</small>` : ''}</span>` +
     `<span class="r">${rate > 0 ? fmtRate(rate) : 'idle'}</span>` +
+    (note ? `<span class="d">${esc(note[1])}</span>` : '') +
     `<span class="m"><i style="width:${(tb * 100).toFixed(1)}%;background:${rgb(rampFor(p)(tb))}"></i>${ownBar}</span></li>`;
 }
 
-// Pinned ports first, in the order they were pinned, then the busiest others.
+// Telnet first while there's any, then pinned ports in the order they were pinned, then the busiest others.
 function renderTop() {
-  const rest = [...ports].filter(([p, e]) => e.rate > 0 && !pinned(p))
+  const tel = ports.get(TELNET), telnet = tel && tel.rate > 0 && !pinned(TELNET);   // telnet: at the top, however little
+  const rest = [...ports].filter(([p, e]) => e.rate > 0 && !pinned(p) && p !== TELNET)
     .sort((a, b) => b[1].rate - a[1].rate).slice(0, 16);
-  const rows = state.pins.map(p => listRow(p, ports.get(p))).concat(rest.map(([p, e]) => listRow(p, e)));
+  const rows = (telnet ? [listRow(TELNET, tel)] : []).concat(state.pins.map(p => listRow(p, ports.get(p))), rest.map(([p, e]) => listRow(p, e)));
   $('top').innerHTML = rows.length ? rows.join('')
     : `<li class="empty">${state.connected ? 'No traffic yet' : 'Waiting for the server…'}</li>`;
   for (const f of listListeners) f();
@@ -948,6 +975,20 @@ function segmented(id, key) {
 }
 segmented('ctl-side', 'side');
 segmented('ctl-proto', 'proto');
+
+// How often the busiest-ports list redraws: slower gives time to click a row before it moves.
+function setListSeconds(s) {
+  listSeconds = LIST_SECONDS.includes(s) ? s : 1;
+  $('ctl-list').value = String(listSeconds);
+  listEvery = Math.max(1, Math.round(listSeconds / tick));
+  listIn = Math.min(listIn, listEvery);
+}
+setListSeconds(Number(loadPref('ports.listSeconds')) || 1);
+$('ctl-list').addEventListener('change', ev => {
+  setListSeconds(Number(ev.target.value));
+  savePref('ports.listSeconds', listSeconds);
+  renderTop();
+});
 
 $('ctl-scale').addEventListener('change', ev => {
   state.max = Number(ev.target.value);
@@ -1063,7 +1104,7 @@ function portsShow(id) {
   if (id === portsOf) { portsLook(); portsNetLook(); return; }
   portsPins.set(portsOf, state.pins);
   portsOf = id;
-  state.pins = portsPins.get(id) || [];
+  state.pins = portsPins.get(id) || [...DEFAULT_PINS];
   portsFresh();
   $('ctl-rate').closest('label').hidden = id !== 'local';   // remote machines send at a set pace
   portsLook();

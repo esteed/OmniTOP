@@ -6,10 +6,10 @@
 //
 // nav.top is the tab: local or remote. nav.machine is the machine looked at: local,
 // a remote one's id, or null for the list of them. activeTab is the page showing:
-// overview, cpu, disk, network, mem, net (ports), or remotes (the list).
+// overview, cpu, disk, network, mem, gpu, net (ports), or remotes (the list).
 // ---------------------------------------------------------------------------
-const PAGES = { overview: 'Overview', cpu: 'CPU', disk: 'Disk', network: 'Network', mem: 'Memory', net: 'Ports' };
-const REMOTE_PAGES = ['overview', 'cpu', 'disk', 'network', 'mem', 'net'];
+const PAGES = { overview: 'Overview', cpu: 'CPU', disk: 'Disk', network: 'Network', mem: 'Memory', gpu: 'GPU', net: 'Ports' };
+const REMOTE_PAGES = ['overview', 'cpu', 'disk', 'network', 'mem', 'gpu', 'net'];
 const HOME = { top: 'local', machine: 'local', page: 'overview' };
 const topButtons = [...document.querySelectorAll('.toptab')], subButtons = [...document.querySelectorAll('.subtab')];
 let nav = {};
@@ -171,10 +171,11 @@ function connect() {
     if (m.id === portsOf) onTick(m);
   });
   es.addEventListener('probe', ev => onProbe(JSON.parse(ev.data)));
-  // scan: watch.js; sys and rmem: memory.js; perf, perfmeta and lat: perf.js
-  for (const [kind, listeners] of [['scan', scanListeners], ['sys', sysListeners], ['rmem', rmemListeners],
+  // scan and telnet: watch.js; sys and rmem: memory.js; perf, perfmeta and lat: perf.js
+  for (const [kind, listeners] of [['scan', scanListeners], ['telnet', telnetListeners], ['sys', sysListeners], ['rmem', rmemListeners],
                                    ['perf', perfListeners.perf], ['perfmeta', perfListeners.perfmeta],
-                                   ['lat', perfListeners.lat], ['found', perfListeners.found], ['procio', perfListeners.procio]]) {
+                                   ['lat', perfListeners.lat], ['found', perfListeners.found], ['procio', perfListeners.procio],
+                                   ['gpu', perfListeners.gpu]]) {
     es.addEventListener(kind, ev => {
       const m = JSON.parse(ev.data);
       for (const f of listeners) f(m);

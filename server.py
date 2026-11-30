@@ -44,7 +44,7 @@ import sysmon
 
 # The app's version, shown in the tab bar. Raise it for each release; build.py
 # reads it from here and stamps it into the exe's file properties.
-VERSION = "2.3.1"
+VERSION = "2.4.0"
 
 # In the packaged exe the web files are unpacked next to the bundled modules.
 HERE = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
@@ -712,7 +712,8 @@ class Demo:
 
     PROCS = {1101: "chrome", 1102: "msedge", 1103: "Spotify", 1104: "OneDrive", 1105: "svchost",
              1106: "ms-teams", 1107: "Code", 1108: "steam", 1109: "postgres", 4: "System",
-             1111: "OUTLOOK", 1112: "ssh", 1113: "TermService"}
+             1111: "OUTLOOK", 1112: "ssh", 1113: "TermService", 1114: "telnet"}
+    TELNET_PEER = "192.168.1.40"               # the demo's telnet server, for TelnetWatch's peers
 
     # remote port, protocol, inbound bytes/s, outbound bytes/s, pid, weight
     PROFILES = [
@@ -763,9 +764,14 @@ class Demo:
                                rout=1.5e5, pid=1113, ttl=1e9, a=self.adapters[0][0]))
         target = 30
         last = time.perf_counter()
+        telnet_at = last + 25                      # a telnet session soon after it starts, then now and then
         while not self._stop.wait(FASTEST_TICK / 2):
             now = time.perf_counter()
             dt, last = now - last, now
+            if now >= telnet_at:
+                telnet_at = now + rng.uniform(240, 420)
+                self.conns.append(dict(l=self._ephemeral(), r=23, proto=TCP, rin=900, rout=150, pid=1114,
+                                       ttl=rng.uniform(15, 25), a=self.adapters[0][0]))
             if rng.random() < dt / 8:
                 target = rng.randint(20, 45)
             while len(self.conns) < target:
@@ -846,8 +852,9 @@ class TickRate:
 
 
 def run_ticker(acc: Accumulator, hub: Hub, names, stop: threading.Event, rate: TickRate,
-               seen: netwatch.PortSeen | None = None, view=lambda: None) -> None:
-    """view() says which adapter's traffic to send: None for all of them."""
+               seen: netwatch.PortSeen | None = None, view=lambda: None, telnet=None) -> None:
+    """view() says which adapter's traffic to send: None for all of them. telnet, a TelnetWatch, is
+    told of every adapter's traffic on port 23, this app's own included."""
     last = time.perf_counter()
     next_t = last + rate.seconds
     report_t, report = last, [0, 0, 0, 0.0]
@@ -864,6 +871,12 @@ def run_ticker(acc: Accumulator, hub: Hub, names, stop: threading.Event, rate: T
         ports, own, (b_in, b_out, own_in, own_out, events) = views.get(view(), views[None])
         if seen is not None:
             seen.note(views[None][0], time.monotonic())   # bubbles know of every adapter's
+        if telnet is not None:
+            for every in views[None][:2]:
+                e = every.get(netwatch.TELNET)
+                if e:                                     # this machine's end, the other end's
+                    telnet.traffic(e[0] + e[2], e[1] + e[3], names(e[4]))
+            telnet.beat()
         rows = [[p, e[0], e[1], e[2], e[3], names(e[4])] for p, e in ports.items()]
         own_rows = [[p, e[0], e[1], e[2], e[3]] for p, e in own.items()]
         hub.publish(json.dumps({"dt": round(dt, 4), "t": rate.seconds, "in": b_in, "out": b_out,
@@ -892,6 +905,7 @@ STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
           "/index.html": ("index.html", "text/html; charset=utf-8"),
           "/app.js": ("app.js", "text/javascript; charset=utf-8"),
           "/disk.js": ("disk.js", "text/javascript; charset=utf-8"),
+          "/gpu.js": ("gpu.js", "text/javascript; charset=utf-8"),
           "/dimm.js": ("dimm.js", "text/javascript; charset=utf-8"),
           "/memory.js": ("memory.js", "text/javascript; charset=utf-8"),
           "/perf.js": ("perf.js", "text/javascript; charset=utf-8"),
@@ -918,14 +932,16 @@ class CountingWriter:
 
 
 def make_handler(hub: Hub, info: dict, port: int, rate: TickRate, on_write=None, perf=None,
-                 details=None, scans=None, system=None, settings=None, discovery=None, ports_view=None):
+                 details=None, scans=None, system=None, settings=None, discovery=None, ports_view=None,
+                 telnet=None):
     """on_write(bytes, client_port) is called for everything sent, when no capture sees it.
 
     details(port) describes the processes on a port (GET /api/port?p=N); scans
     lists the port scans seen recently (GET /api/scans); settings holds the
     remote machines (GET and POST /api/machines); discovery finds agents on the
     local networks (GET and POST /api/found); ports_view(key or None) says which of
-    this PC's adapters the Ports page shows (POST /api/ports).
+    this PC's adapters the Ports page shows (POST /api/ports); telnet lists the telnet
+    sessions seen recently (GET /api/telnet).
     """
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
     allowed_origins = {f"http://{h}" for h in allowed_hosts}
@@ -987,6 +1003,11 @@ def make_handler(hub: Hub, info: dict, port: int, rate: TickRate, on_write=None,
                 found = scans.views() + (perf.remote_scans.views() if perf is not None else [])
                 body = json.dumps({"scans": found, "now": round(time.time(), 1)},
                                   separators=(",", ":")).encode()
+                self._send(200, "application/json", body)
+            elif path == "/api/telnet" and telnet is not None:
+                # This PC's telnet sessions, and remote machines', which say which ("m").
+                found = telnet.views() + (perf.remote_scans.telnet_views() if perf is not None else [])
+                body = json.dumps({"telnet": found, "now": round(time.time(), 1)}, separators=(",", ":")).encode()
                 self._send(200, "application/json", body)
             elif path == "/api/machines" and settings is not None:
                 body = json.dumps({"machines": settings.list(), "problem": settings.problem}).encode()
@@ -1343,6 +1364,9 @@ class Server:
         # Which processes use each port (for the pinned-port bubbles), and port scans
         self.seen = netwatch.PortSeen()
         self.scans = netwatch.ScanWatch(self.hub, live=mode != "demo")
+        self.telnet = netwatch.TelnetWatch(self.hub, peers=(lambda: [(Demo.TELNET_PEER, "client")]) if mode == "demo"
+                                           else netwatch.telnet_peers)
+        self.scans.telnet = self.telnet
         self.demo_scans = None
         if mode == "demo":
             self.source = Demo(self.acc)
@@ -1373,7 +1397,7 @@ class Server:
                 ("127.0.0.1", self.port),
                 make_handler(self.hub, info, self.port, self.rate, on_write, self.perf,
                              self.details, self.scans, self.sysmon, self.settings, self.discovery,
-                             self.set_ports_view))
+                             self.set_ports_view, self.telnet))
         except BaseException:
             self.source.stop()
             self.scans.stop()
@@ -1386,7 +1410,7 @@ class Server:
         self.url = f"http://127.0.0.1:{self.port}/"
         threading.Thread(target=run_ticker,
                          args=(self.acc, self.hub, self.source.names, self.done, self.rate, self.seen,
-                               lambda: self.ports_view),
+                               lambda: self.ports_view, self.telnet),
                          name="ticker", daemon=True).start()
         self.sysmon.start()
 

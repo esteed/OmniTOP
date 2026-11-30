@@ -49,6 +49,7 @@
   <button type="button" role="tab" id="tabbtn-disk" class="subtab" data-page="disk" aria-controls="tab-perf">Disk</button>
   <button type="button" role="tab" id="tabbtn-network" class="subtab" data-page="network" aria-controls="tab-perf">Network</button>
   <button type="button" role="tab" id="tabbtn-mem" class="subtab" data-page="mem" aria-controls="tab-mem">Memory</button>
+  <button type="button" role="tab" id="tabbtn-gpu" class="subtab" data-page="gpu" aria-controls="tab-perf">GPU</button>
   <button type="button" role="tab" id="tabbtn-net" class="subtab" data-page="net" aria-controls="tab-net">Ports</button>
 </nav>
 
@@ -178,7 +179,7 @@
   </header>
   <main>
     <div id="stage" class="stage">
-      <canvas id="cv" role="img" aria-label="Isometric bar grid of traffic per network port. Scroll to zoom, drag to move. The busiest ports are listed alongside."></canvas>
+      <canvas id="cv" role="img" aria-label="Isometric bar grid of traffic per network port. Roll the mouse wheel to zoom; hold the wheel (or the left button) down and drag to move around. The busiest ports are listed alongside."></canvas>
       <div id="tip" class="tip" hidden></div>
       <div class="legend">
         <span class="item">Traffic per port, log scale
@@ -188,14 +189,25 @@
         <span class="item"><span class="sw own"></span><span id="own-text">This app's own traffic</span></span>
         <span class="item"><span class="sw jump"></span>Traffic jump</span>
         <span class="item"><span class="sw probe"></span>Probed by a port scan</span>
-        <span class="item muted">Scroll to zoom · drag to move · hover for details</span>
+        <span class="item mouse-hint" title="Reset view puts the zoom and position back"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="1.5" width="8" height="13" rx="4"/><path d="M8 1.5v4.5"/><rect x="7" y="3.6" width="2" height="2.6" rx="1" class="wheel"/></svg>Middle mouse button: roll the wheel to zoom in and out · hold the wheel down and drag to move around (the left button drags too) · hover for details</span>
       </div>
       <div id="alerts" class="alerts" aria-live="assertive"></div>
       <p id="ports-note" class="ports-note" role="status" hidden></p>
     </div>
     <aside>
-      <h2>Busiest ports</h2>
-      <p class="hint">Click a port to pin it to the top and highlight it. Click again to unpin. Rest the pointer on a pinned port for 2 seconds to see the processes using it.</p>
+      <div class="aside-head">
+        <h2>Busiest ports</h2>
+        <label class="sel" title="How often the list is redrawn. Slower leaves the rows still for longer, so there's time to click one.">Update every
+          <select id="ctl-list">
+            <option value="1" selected>1 s</option>
+            <option value="2">2 s</option>
+            <option value="3">3 s</option>
+            <option value="4">4 s</option>
+            <option value="5">5 s</option>
+          </select>
+        </label>
+      </div>
+      <p class="hint">Click a port to pin it to the top and highlight it. Click again to unpin. Rest the pointer on a pinned port for 2 seconds to see the processes using it. SSH, HTTP and HTTPS (22, 80 and 443) are pinned to start with. Common ports say what they're usually for.</p>
       <ol id="top"><li class="empty">Waiting for traffic…</li></ol>
     </aside>
     <div id="bubbles" class="bubbles"></div>
@@ -208,8 +220,6 @@
     <div class="stats">
       <div class="stat"><span class="k">Memory in use</span><span id="ms-ram" class="v">–</span></div>
       <div class="stat"><span class="k" id="ms-commit-k">Committed</span><span id="ms-commit" class="v">–</span></div>
-      <div class="stat" data-gpu hidden><span class="k">GPU memory</span><span id="ms-vram" class="v">–</span></div>
-      <div class="stat" data-gpu hidden><span class="k">GPU 3D</span><span id="ms-3d" class="v">–</span></div>
       <div class="stat"><span class="k">CPU</span><span id="ms-cpu" class="v">–</span></div>
     </div>
     <div class="controls">
@@ -229,19 +239,18 @@
   </header>
   <main>
     <div id="mstage" class="stage">
-      <canvas id="mcv" role="img" aria-label="System memory as one bar from 0 to the installed size, split into the kinds of memory in use, modified, standby, free and hardware reserved, each labelled with its size. Below it: in use, available, cached and committed totals, memory by program, the memory modules, what each physical address holds, and GPU memory by process."></canvas>
+      <canvas id="mcv" role="img" aria-label="System memory as one bar from 0 to the installed size, split into the kinds of memory in use, modified, standby, free and hardware reserved, each labelled with its size. Below it: in use, available, cached and committed totals, memory by program, the memory modules, and what each physical address holds."></canvas>
       <div id="mtip" class="tip" hidden></div>
       <div id="mmsg" class="msg" hidden></div>
       <div id="mlegend" class="legend"></div>
     </div>
     <aside>
-      <h2>Utilization <span class="muted">· last 60 s</span></h2>
+      <h2>CPU <span class="muted">· last 60 s</span></h2>
       <div class="chart">
-        <canvas id="ucv" role="img" aria-label="Line chart of GPU 3D and CPU utilization over the last 60 seconds"></canvas>
+        <canvas id="ucv" role="img" aria-label="Line chart of CPU utilization over the last 60 seconds"></canvas>
         <div id="utip" class="tip" hidden></div>
       </div>
       <div class="chart-key">
-        <span data-gpu hidden><i class="ln g3d"></i>GPU 3D <b id="key-3d">–</b></span>
         <span><i class="ln cpu"></i>CPU <b id="key-cpu">–</b></span>
       </div>
       <h2 id="commit-title" title="Memory Windows has promised to programs, kept in RAM or the page file. When it reaches the limit, programs can't get more until something closes or the page file grows.">Committed memory <span class="muted">· last 60 s</span></h2>
@@ -253,12 +262,6 @@
         <span><i class="ln commit"></i>Committed <b id="key-commit">–</b></span>
         <span><i class="ln ram"></i>In use <b id="key-ramuse">–</b></span>
         <span><i class="ln limit"></i>Limit <b id="key-limit">–</b></span>
-      </div>
-      <div data-gpu hidden>
-        <h2 id="engines-title">GPU engines</h2>
-        <ol id="engines" class="meters"><li class="empty">Waiting for data…</li></ol>
-        <h2>GPU memory by process</h2>
-        <ol id="gprocs" class="meters"><li class="empty">Waiting for data…</li></ol>
       </div>
     </aside>
   </main>
@@ -320,6 +323,7 @@
 <script src="/perf.js"></script>
 <script src="/watch.js"></script>
 <script src="/disk.js"></script>
+<script src="/gpu.js"></script>
 <script src="/views.js"></script>
 <script src="/remote.js"></script>
 <script src="/shell.js"></script>

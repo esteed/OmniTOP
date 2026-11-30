@@ -199,7 +199,7 @@ function retarget(old, parts) {
 function takeSys(m) {   // a sample, into mem
   mem.last = m;
   mem.os = m.os || 'windows';
-  const ram = m.ram, gpu = m.gpu;
+  const ram = m.ram, gpu = null;   // GPUs have a page of their own (gpu.js)
   const shape = () => [!!mem.map, !!mem.phys, !!mem.dimms, mem.dimms ? mem.dimms.modules.length : 0,
     mem.psegs.length > 0, mem.gsegs.length > 0].join();
   const before = shape();
@@ -251,7 +251,6 @@ function showSys({ inUse, reshaped, kinds }) {   // the page's machine has a new
   if (now - mem.textAt >= M_TEXT_MS) {
     mem.textAt = now;
     renderMemStats(inUse);
-    renderMeters();
     renderMemMsg();
     if (mem.hover && mem.mouse) showMemTip();
   }
@@ -272,8 +271,7 @@ function setMemMachine(id) {
                           kinds: mem.segs.map(s => s.key).join(',') + '|' });
   else {
     $('mlegend').innerHTML = '';
-    for (const x of ['ms-ram', 'ms-commit', 'ms-vram', 'ms-3d', 'ms-cpu', 'key-3d', 'key-cpu', 'key-commit', 'key-ramuse', 'key-limit']) $(x).textContent = '–';
-    showGpu(false);
+    for (const x of ['ms-ram', 'ms-commit', 'ms-cpu', 'key-cpu', 'key-commit', 'key-ramuse', 'key-limit']) $(x).textContent = '–';
     renderMemMsg();
     mlayout();
   }
@@ -1401,10 +1399,7 @@ function renderMemStats(inUse) {
   const m = mem.last, h = mem.hist[mem.hist.length - 1];
   const r = m.ram && m.ram.uses ? m.ram : null;
   $('ms-ram').textContent = r ? `${fmtGB(inUse)} / ${capacity(r.installed)} GB` : '–';
-  showGpu(!!m.gpu);
-  $('ms-vram').textContent = m.gpu ? `${fmtGB(m.gpu.used)} / ${capacity(m.gpu.vram)} GB` : '–';
-  const g3d = h.g3d != null ? pct(h.g3d / 100) : '–', cpu = h.cpu != null ? pct(h.cpu / 100) : '–';
-  $('ms-3d').textContent = $('key-3d').textContent = g3d;
+  const cpu = h.cpu != null ? pct(h.cpu / 100) : '–';
   $('ms-cpu').textContent = $('key-cpu').textContent = cpu;
   const c = m.commit;
   const swap = !c && m.swap && m.swap.total ? m.swap : null;
@@ -1418,11 +1413,6 @@ function renderMemStats(inUse) {
   $('ms-commit').parentElement.title = c ? `Peak since Windows started: ${fmtGB(c.peak)} GB` : '';
 }
 
-// A machine without a graphics card with its own memory shows nothing about one.
-function showGpu(on) {
-  for (const el of document.querySelectorAll('#tab-mem [data-gpu]')) el.hidden = !on;
-}
-
 function renderLegend() {
   const pair = (a, b, label) => `<span class="item"><span class="sw" style="background:linear-gradient(90deg, ${a} 50%, ${b} 50%)"></span>${label}</span>`;
   const items = mem.segs.map(s => `<span class="item">${swatch(kindColor(s.key))}${esc(kindOf(s.key).name)}</span>`);
@@ -1431,24 +1421,6 @@ function renderLegend() {
   items.push('<span class="item muted">Hover for details · scroll for more</span>');
   $('mlegend').innerHTML = items.join('');
   if (ML) mlayout();   // the legend sits below everything, so the height depends on it
-}
-
-function meterRow(name, value, t) {
-  t = Math.max(0, Math.min(1, t));
-  return `<li><span class="n">${esc(name)}</span><span class="v">${value}</span>` +
-    `<span class="m"><i style="width:${(t * 100).toFixed(1)}%;background:${rgb(ramp(t))}"></i></span></li>`;
-}
-
-function renderMeters() {
-  const m = mem.last, gpu = m.gpu;
-  const none = `<li class="empty">${esc(m.gpuErr || m.err || 'No GPU data')}</li>`;
-  $('engines').innerHTML = gpu && gpu.engines.length
-    ? gpu.engines.map(([k, v]) => meterRow(k, pct(v / 100), v / 100)).join('') : none;
-  const rows = gpu ? gpu.procs.map(([name, b]) => meterRow(name, fmtSize(b), b / gpu.vram)) : [];
-  if (gpu && gpu.unowned >= MiB) {   // driver memory and surfaces shared between apps
-    rows.push(meterRow('Not owned by one app', fmtSize(gpu.unowned), gpu.unowned / gpu.vram).replace('<li>', '<li class="other">'));
-  }
-  $('gprocs').innerHTML = rows.length ? rows.join('') : none;
 }
 
 function renderMemMsg() {
@@ -1613,7 +1585,7 @@ class LineChart {
 }
 
 const utilChart = new LineChart('ucv', 'utip', {
-  series: [{ key: 'cpu', label: 'CPU', cls: 'cpu' }, { key: 'g3d', label: 'GPU 3D', cls: 'g3d', hide: () => !(mem.last && mem.last.gpu) }],
+  series: [{ key: 'cpu', label: 'CPU', cls: 'cpu' }],
   max: () => 100,
   ticks: () => [0, 50, 100],
   axis: v => `${v}%`,
