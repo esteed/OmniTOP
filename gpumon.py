@@ -31,8 +31,10 @@ import math
 import os
 import random
 import re
+import threading
 import time
 from ctypes import wintypes
+from functools import lru_cache
 
 VENDORS = {0x10DE: "NVIDIA", 0x1002: "AMD", 0x1022: "AMD", 0x8086: "Intel", 0x1414: "Microsoft", 0x5143: "Qualcomm"}
 ENGINE_ORDER = ["3D", "Compute", "Copy", "Video decode", "Video encode", "Video processing"]
@@ -83,36 +85,48 @@ def luid_key(high: int, low: int) -> str:
     return "%08x_%08x" % (high & 0xFFFFFFFF, low & 0xFFFFFFFF)
 
 
+@lru_cache(maxsize=16384)
+def _parse(inst: str) -> tuple | None:
+    """A counter instance's (PID or None, adapter key, engine number or None, engine label or None).
+    The same names come back every sample, so they're read once."""
+    m = _INST.match(inst)
+    if not m:
+        return None
+    eng = m.group(5)
+    return (int(m.group(1)) if m.group(1) else None, luid_key(int(m.group(2), 16), int(m.group(3), 16)),
+            None if eng is None else int(eng), None if eng is None else engine_label(m.group(6) or "Other"))
+
+
 def from_counters(data: dict, names=lambda pid: "") -> dict[str, dict]:
     """Per adapter (by LUID key): what the GPU counters say. data: {PDH key: {instance: value}}."""
     out: dict[str, dict] = {}
 
-    def adapter(m) -> dict:
-        key = luid_key(int(m.group(2), 16), int(m.group(3), 16))
+    def adapter(key: str) -> dict:
         return out.setdefault(key, {"nodes": {}, "procs": {}, "used": None, "shared": None, "committed": None})
 
     for inst, v in data.get("engine", {}).items():
-        m = _INST.match(inst)
-        if not m or m.group(5) is None:
+        p = _parse(inst)
+        if not p or p[2] is None:
             continue
-        a = adapter(m)
-        node = a["nodes"].setdefault(int(m.group(5)), [engine_label(m.group(6) or "Other"), 0.0])
+        pid, key, n, label = p
+        a = adapter(key)
+        node = a["nodes"].setdefault(n, [label, 0.0])
         node[1] += v
-        if m.group(1):
-            p = a["procs"].setdefault(int(m.group(1)), {"eng": {}, "ded": 0.0, "sh": 0.0})
-            p["eng"][int(m.group(5))] = p["eng"].get(int(m.group(5)), 0.0) + v
+        if pid is not None:
+            pr = a["procs"].setdefault(pid, {"eng": {}, "ded": 0.0, "sh": 0.0})
+            pr["eng"][n] = pr["eng"].get(n, 0.0) + v
     for key, field in (("dedicated", "used"), ("shared", "shared"), ("committed", "committed")):
         for inst, v in data.get(key, {}).items():
-            m = _INST.match(inst)
-            if m and not m.group(1):
-                a = adapter(m)
+            p = _parse(inst)
+            if p and p[0] is None:
+                a = adapter(p[1])
                 a[field] = (a[field] or 0) + v
     for key, field in (("pdedicated", "ded"), ("pshared", "sh")):
         for inst, v in data.get(key, {}).items():
-            m = _INST.match(inst)
-            if m and m.group(1):
-                p = adapter(m)["procs"].setdefault(int(m.group(1)), {"eng": {}, "ded": 0.0, "sh": 0.0})
-                p[field] += v
+            p = _parse(inst)
+            if p and p[0] is not None:
+                pr = adapter(p[1])["procs"].setdefault(p[0], {"eng": {}, "ded": 0.0, "sh": 0.0})
+                pr[field] += v
     final = {}
     for key, a in out.items():
         nodes = {n: [label, min(100.0, v)] for n, (label, v) in a["nodes"].items()}
@@ -299,10 +313,37 @@ class Nvml:
         drv = ctypes.create_string_buffer(80)
         self.driver = drv.value.decode() if self.lib.nvmlSystemGetDriverVersion(drv, 80) == 0 else ""
         self.fixed: dict[int, dict] = {}       # per device: what doesn't change
+        # PCIe traffic: NVML counts it over a short window, so each call waits 20-30 ms (without
+        # using the CPU). A thread of its own reads it while read() is being called, so read() doesn't wait.
+        self._pcie: dict[int, tuple] = {}      # per device: (sent, received) KB/s, or None
+        self._pcie_lock = threading.Lock()
+        self._pcie_thread: threading.Thread | None = None
+        self._pcie_wanted = 0.0
+        self._closing = False
 
     def _u(self, fn, *args) -> int | None:
         v = ctypes.c_uint()
         return v.value if fn(*args, ctypes.byref(v)) == 0 else None
+
+    def _pcie_loop(self) -> None:
+        while True:
+            with self._pcie_lock:
+                if self._closing or time.monotonic() - self._pcie_wanted > 2.0:   # not read lately: stop
+                    self._pcie_thread = None
+                    return
+            for d, _, _ in self.devices:
+                self._pcie[d.value] = (self._u(self.lib.nvmlDeviceGetPcieThroughput, d, 0),
+                                       self._u(self.lib.nvmlDeviceGetPcieThroughput, d, 1))
+            time.sleep(0.02)
+
+    def pcie(self, d) -> tuple:
+        """The latest (sent, received) KB/s the PCIe thread read for a device, starting it if need be."""
+        with self._pcie_lock:
+            self._pcie_wanted = time.monotonic()
+            if self._pcie_thread is None and not self._closing:
+                self._pcie_thread = threading.Thread(target=self._pcie_loop, name="nvml-pcie", daemon=True)
+                self._pcie_thread.start()
+        return self._pcie.get(d.value, (None, None))
 
     def read(self, d) -> dict:
         lib, u, m = self.lib, self._u, {}
@@ -335,7 +376,7 @@ class Nvml:
         if lib.nvmlDeviceGetEncoderStats(d, ctypes.byref(sessions), ctypes.byref(fps), ctypes.byref(latency)) == 0:
             m["encSessions"], m["encFps"] = sessions.value, fps.value
             m["encLatency"] = latency.value if sessions.value else None
-        tx, rx = u(lib.nvmlDeviceGetPcieThroughput, d, 0), u(lib.nvmlDeviceGetPcieThroughput, d, 1)
+        tx, rx = self.pcie(d)
         m["pcieTx"] = None if tx is None else tx * 1024
         m["pcieRx"] = None if rx is None else rx * 1024
         m["pcieGen"] = u(lib.nvmlDeviceGetCurrPcieLinkGeneration, d)
@@ -353,6 +394,11 @@ class Nvml:
         return {k: v for k, v in m.items() if v is not None}
 
     def close(self) -> None:
+        with self._pcie_lock:
+            self._closing = True
+            thread = self._pcie_thread
+        if thread is not None:
+            thread.join(0.5)                   # mid-call, it finishes within ~60 ms
         try:
             self.lib.nvmlShutdown()
         except OSError:
@@ -375,6 +421,8 @@ class LocalGpus:
         except (OSError, AttributeError):
             self.nvml = None
         self.last_bw: dict[str, tuple] = {}
+        self.node_perf: dict[tuple, object] = {}       # (adapter key, engine) -> its clock and voltage, as last asked
+        self.node_at = 0.0
         # One entry per GPU: the adapter the counters report on (a GPU can appear twice, once as
         # a display adapter), not Microsoft's software renderer, and one with an engine or memory.
         seen = set(from_counters(self.counters.collect(), names))
@@ -391,8 +439,13 @@ class LocalGpus:
                 a["name"] = a["nv"][1]
             a["name"] = a["name"] or "%s GPU" % (a["vendor"] or "")
 
+    NODE_EVERY = 0.25    # seconds: each engine's clock costs ~0.3 ms of CPU to ask for, so at most 4 times a second
+
     def sample(self) -> list[dict]:
         pdh = from_counters(self.counters.collect(), self.names)
+        fresh = time.monotonic() - self.node_at >= self.NODE_EVERY
+        if fresh:
+            self.node_at = time.monotonic()
         out = []
         for a in self.adapters:
             c = pdh.get(a["key"], {})
@@ -428,7 +481,9 @@ class LocalGpus:
                     m["fanRpmMax"] = caps.MaxFanRPM
             nodes = []
             for n, label, util in c.get("nodes", []):
-                np_ = self.kmt.node(a, n)
+                if fresh or (a["key"], n) not in self.node_perf:
+                    self.node_perf[(a["key"], n)] = self.kmt.node(a, n)
+                np_ = self.node_perf[(a["key"], n)]
                 mhz = round(np_.Frequency / 1e6) if np_ is not None and np_.Frequency else None
                 nodes.append([label, util, mhz])
                 if np_ is not None and label == "3D":
@@ -639,12 +694,16 @@ class DemoGpus:
     def __init__(self, seed: int = 0, name: str = "Simulated GPU 24 GB") -> None:
         self.rng = random.Random(seed or None)
         self.name, self.t0 = name, time.monotonic()
+        self.last = self.t0
         self.load, self.vram_used = 0.55, 9.0e9
 
     def sample(self) -> list[dict]:
-        rng, t = self.rng, time.monotonic() - self.t0
-        self.load = min(0.99, max(0.05, self.load + rng.gauss(0, 0.04) + 0.02 * math.sin(t / 9)))
-        self.vram_used = min(22e9, max(4e9, self.vram_used + rng.gauss(0, 0.05e9)))
+        rng, now = self.rng, time.monotonic()
+        t, dt = now - self.t0, min(2.0, max(0.01, now - self.last))
+        self.last = now
+        # Random walks step by sqrt(dt), so they wander as fast at any sample rate.
+        self.load = min(0.99, max(0.05, self.load + rng.gauss(0, 0.04 * math.sqrt(dt)) + 0.02 * dt * math.sin(t / 9)))
+        self.vram_used = min(22e9, max(4e9, self.vram_used + rng.gauss(0, 0.05e9 * math.sqrt(dt))))
         load, gb = self.load, 1 << 30
         temp = 38 + 40 * load + rng.gauss(0, 0.4)
         power = 40 + 300 * load + rng.gauss(0, 4)

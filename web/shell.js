@@ -165,7 +165,11 @@ function connect() {
     portsNetLook(true);
     renderStatus();
   };
-  es.onmessage = ev => { if (portsOf === 'local') onTick(JSON.parse(ev.data)); };   // this PC's ports
+  es.onmessage = ev => {   // this PC's ports
+    const m = JSON.parse(ev.data);
+    for (const f of localTickListeners) f(m);
+    if (portsOf === 'local') onTick(m);
+  };
   es.addEventListener('rports', ev => {   // a remote machine's, while its Ports page shows
     const m = JSON.parse(ev.data);
     if (m.id === portsOf) onTick(m);

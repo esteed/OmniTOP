@@ -6,9 +6,15 @@
     python3 omnitop-agent.py                             just run, until Ctrl+C
 
 Options: --port N (default 7820), --listen ADDRESS (default: all addresses),
-and with --install, --replace to stop CPU Graph's cpugraph-agent if it has the port.
+and with --install, --replace to stop CPU Graph's cpugraph-agent if it has the port,
+and --dir FOLDER to put the program somewhere other than /usr/local/lib/omnitop-agent.
+Where /usr is read-only, it goes in /var/lib/omnitop-agent (or /opt/omnitop-agent).
 
-Running --install again upgrades it. An upgrade is all or nothing: the new version is
+On TrueNAS, put it on a pool to keep it across TrueNAS updates, e.g.
+    sudo python3 omnitop-agent.py --install --dir /mnt/tank/omnitop-agent
+and it adds an Init/Shutdown Script that installs it again after one.
+
+Running --install again upgrades it, in the same folder. An upgrade is all or nothing: the new version is
 tried before anything changes, and if it doesn't answer once it's in place, the one that
 was there runs again.
 
@@ -53,7 +59,7 @@ try:
 except ImportError:          # the tests run on Windows
     pwd = None
 
-VERSION = "2.3.1"
+VERSION = "2.5.1"
 PROTOCOL = 2
 DEFAULT_PORT = 7820
 DEFAULT_MS, MIN_MS, MAX_MS = 1000, 10, 10000
@@ -71,6 +77,9 @@ TOP_PROGRAMS = 30
 
 NAME = "omnitop-agent"
 INSTALLED = "/usr/local/lib/omnitop-agent/omnitop-agent.py"
+# Where --install puts the program, the first that can be written: /usr is read-only on
+# some systems (TrueNAS, image-based ones). --dir chooses another.
+PLACES = (os.path.dirname(INSTALLED), "/var/lib/omnitop-agent", "/opt/omnitop-agent")
 UNIT = "/etc/systemd/system/omnitop-agent.service"
 PORTS_NAME = "omnitop-agent-ports"
 PORTS_UNIT = "/etc/systemd/system/omnitop-agent-ports.service"
@@ -2693,6 +2702,103 @@ def installed_port():
     return int(m.group(1)) if m else 0
 
 
+def installed_program():
+    """Where the installed program is, as its service says; INSTALLED if it doesn't."""
+    m = re.search(r" -I (/\S+) --port", read(UNIT) or "")
+    return m.group(1) if m else INSTALLED
+
+
+def readable_by_nobody(path):
+    """Whether an account with no rights (as the service runs as) can read a file."""
+    if not hasattr(os, "fork") or not pwd:
+        return True
+    try:
+        who = pwd.getpwnam("nobody")
+        uid, gid = who.pw_uid, who.pw_gid
+    except KeyError:
+        uid = gid = 65534
+    pid = os.fork()
+    if pid == 0:                                       # the child gives up root, and tries
+        try:
+            os.setgroups([])
+            os.setgid(gid)
+            os.setuid(uid)
+            with open(path, "rb") as f:
+                f.read(1)
+            os._exit(0)
+        except BaseException:
+            os._exit(1)
+    return os.waitpid(pid, 0)[1] == 0
+
+
+# Folders a service can't see into, or that are emptied
+HIDDEN = ("/tmp", "/var/tmp", "/home", "/root", "/run", "/dev", "/proc", "/sys")
+
+
+def usable_dir(folder):
+    """Whether the program can be installed in a folder. Returns what's wrong, or ""."""
+    if not re.match(r"^/[A-Za-z0-9._/:+-]*$", folder):
+        return "it has to be a full path, without spaces"
+    if any(folder == h or folder.startswith(h + "/") for h in HIDDEN):
+        return "services can't see into %s" % next(h for h in HIDDEN if folder == h or folder.startswith(h + "/"))
+    probe = os.path.join(folder, ".omnitop-agent-probe")
+    made = not os.path.isdir(folder)
+    try:
+        os.makedirs(folder, 0o755, exist_ok=True)
+        write_whole(probe, b"", 0o644)
+    except OSError as exc:
+        return "it can't be written (%s)" % (exc.strerror or exc)
+    try:
+        if not readable_by_nobody(probe):
+            return "the agent's account (it has no rights) can't read files there: every folder above it has to let others in (chmod o+x)"
+        return ""
+    finally:
+        try:
+            os.remove(probe)
+            if made:
+                os.rmdir(folder)                       # made again when it's used
+        except OSError:
+            pass
+
+
+# TrueNAS: /usr is read-only, and an update of TrueNAS starts from a new copy of the system,
+# without the agent's service. A copy of the program on a pool (under /mnt) is kept,
+# though, and so is the list of commands TrueNAS runs when it starts (System, Advanced
+# Settings, Init/Shutdown Scripts). One of those installs the agent again.
+TRUENAS_NOTE = "OmniTOP agent"                         # the Init/Shutdown Script's description
+
+
+def truenas():
+    return bool(shutil.which("midclt")) and os.path.exists("/data/freenas-v1.db")
+
+
+def midclt(*args):
+    """Ask TrueNAS's middleware; what it answers, or None."""
+    status, out = command("midclt", "call", *args, timeout=30)
+    if status:
+        return None
+    try:
+        return json.loads(out) if out else True
+    except ValueError:
+        return None
+
+
+def truenas_keep(line):
+    """Have TrueNAS run a command line when it starts, or none (None) of the agent's. Returns whether that worked."""
+    found = midclt("initshutdownscript.query", json.dumps([["comment", "=", TRUENAS_NOTE]]))
+    if not isinstance(found, list):
+        return False
+    ids = [s["id"] for s in found if isinstance(s, dict) and "id" in s]
+    if line is not None:
+        spec = json.dumps({"type": "COMMAND", "command": line, "when": "POSTINIT", "enabled": True,
+                           "timeout": 120, "comment": TRUENAS_NOTE})
+        if ids and found[0].get("command") == line and found[0].get("enabled") and len(ids) == 1:
+            return True
+        if not (midclt("initshutdownscript.update", str(ids.pop(0)), spec) if ids else midclt("initshutdownscript.create", spec)):
+            return False
+    return all(midclt("initshutdownscript.delete", str(i)) is not None for i in ids)
+
+
 def try_out(python, program):
     """Run a copy of the agent briefly, on a port of its own, and see that it works. Returns what's wrong, or ""."""
     status, out = command(python, "-I", program, "--check", timeout=30)
@@ -2759,6 +2865,7 @@ def write_whole(path, data, mode):
 
 def start_service(port, version, listen):
     """Start what's installed and wait for it. Returns what's wrong, or ""."""
+    command("systemctl", "reset-failed", NAME, PORTS_NAME)   # starts that failed (a pool not there yet) don't stop this one
     for args in (("daemon-reload",), ("enable", NAME), ("restart", NAME)):
         status, out = command("systemctl", *args)
         if status:
@@ -2774,10 +2881,32 @@ def start_service(port, version, listen):
     return "it isn't answering on TCP port %d" % port
 
 
-def install(port, listen, replace):
+def where_to(folder, old_path):
+    """The folder to install the program in: the one asked for, else the one it's in now
+    (if that was chosen), else the first of PLACES that can be written."""
+    if folder:
+        folder = os.path.normpath(folder)
+        wrong = usable_dir(folder)
+        if wrong:
+            raise SystemExit("The agent can't go in %s: %s. Nothing was changed." % (folder, wrong))
+        return folder
+    kept = os.path.dirname(old_path)
+    tried = []
+    for place in ([] if kept in PLACES else [kept]) + list(PLACES):
+        wrong = usable_dir(place)
+        if not wrong:
+            return place
+        tried.append("%s: %s" % (place, wrong))
+    raise SystemExit("There's nowhere to install the agent, so nothing was changed.\n  %s\n"
+                     "Choose a folder with --dir, e.g. sudo python3 %s --install --dir /srv/omnitop-agent"
+                     % ("\n  ".join(tried), sys.argv[0]))
+
+
+def install(port, listen, replace, folder=""):
     need_root("--install")
     me = os.path.abspath(__file__)
-    old_unit, old_program, old_ports = read_whole(UNIT), read_whole(INSTALLED), read_whole(PORTS_UNIT)
+    old_path = installed_program()
+    old_unit, old_program, old_ports = read_whole(UNIT), read_whole(old_path), read_whole(PORTS_UNIT)
     old_port = installed_port()
     if not port:                                       # an upgrade keeps its port and address
         port = old_port or DEFAULT_PORT
@@ -2790,14 +2919,19 @@ def install(port, listen, replace):
     wrong = try_out(python, me)                        # before anything is touched
     if wrong:
         raise SystemExit("This version doesn't work on this machine, so nothing was changed.\n" + wrong)
+    folder = where_to(folder, old_path if old_unit else INSTALLED)
+    program = os.path.join(folder, "omnitop-agent.py")
     command("systemctl", "stop", NAME)
     replaced = False
 
     def undo(why):
         """Put back what was running before, and stop."""
         command("systemctl", "stop", NAME)
+        if not (old_unit and old_program and program == old_path) and os.path.realpath(program) != os.path.realpath(me):
+            forget(program)
         if old_unit and old_program:
-            write_whole(INSTALLED, old_program, 0o644)
+            if os.path.realpath(program) == os.path.realpath(old_path):   # it was written over
+                write_whole(old_path, old_program, 0o644)
             write_whole(UNIT, old_unit, 0o644)
             if old_ports:
                 write_whole(PORTS_UNIT, old_ports, 0o644)
@@ -2810,11 +2944,7 @@ def install(port, listen, replace):
         else:
             command("systemctl", "disable", NAME)
             remove_ports()
-            for path in (UNIT, INSTALLED):
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
+            forget(UNIT)
             command("systemctl", "daemon-reload")
             if replaced and command("systemctl", "enable", "--now", "cpugraph-agent")[0] == 0:
                 why += "\ncpugraph-agent is running again."
@@ -2832,15 +2962,16 @@ def install(port, listen, replace):
         there = port_free(port)
     if there:
         undo("TCP port %d is in use by something else. Choose another with --port." % port)
-    os.makedirs(os.path.dirname(INSTALLED), exist_ok=True)
-    os.chmod(os.path.dirname(INSTALLED), 0o755)
-    if me != INSTALLED:
-        write_whole(INSTALLED, read_whole(me), 0o644)
+    os.makedirs(folder, 0o755, exist_ok=True)
+    if folder in PLACES:
+        os.chmod(folder, 0o755)
+    if os.path.realpath(me) != os.path.realpath(program):
+        write_whole(program, read_whole(me), 0o644)
     if shutil.which("restorecon"):
-        command("restorecon", "-R", os.path.dirname(INSTALLED))
-    write_whole(UNIT, (UNIT_TEXT % {"python": python, "program": INSTALLED, "port": port,
+        command("restorecon", *([folder, program] if folder in PLACES else [program]))
+    write_whole(UNIT, (UNIT_TEXT % {"python": python, "program": program, "port": port,
                                     "listen": " --listen " + listen if listen else ""}).encode("utf-8"), 0o644)
-    write_whole(PORTS_UNIT, (PORTS_UNIT_TEXT % {"python": python, "program": INSTALLED, "port": port}).encode("utf-8"), 0o644)
+    write_whole(PORTS_UNIT, (PORTS_UNIT_TEXT % {"python": python, "program": program, "port": port}).encode("utf-8"), 0o644)
     wrong = start_service(port, VERSION, listen)
     if wrong:
         print(command("journalctl", "-u", NAME, "-n", "20", "--no-pager")[1])
@@ -2861,9 +2992,40 @@ def install(port, listen, replace):
     if replaced:
         print("It takes the place of cpugraph-agent, which is stopped. "
               "(To go back: systemctl disable --now omnitop-agent && systemctl enable --now cpugraph-agent)")
+    if old_unit and old_path != program and os.path.dirname(old_path) in PLACES:   # it moved
+        forget(old_path)
     print("omnitop-agent %s is running on TCP port %d and starts with the system.%s" % (
         VERSION, port, "" if old_unit else "\nIn OmniTOP, choose Remote, Add machine, and enter this machine's name or address."))
+    if truenas():
+        print(truenas_install(program, port, listen))
+    elif folder != PLACES[0]:
+        print("It's installed in %s." % folder)
     return 0
+
+
+def forget(path):
+    """Remove a file, and its folder if that's one of PLACES and is empty now."""
+    for remove, what in ((os.remove, path), (os.rmdir, os.path.dirname(path))):
+        if what == path or what in PLACES:
+            try:
+                remove(what)
+            except OSError:
+                pass
+
+
+def truenas_install(program, port, listen):
+    """After an install on TrueNAS: keep the agent across TrueNAS updates, if it's on a pool. Returns what to say."""
+    if not program.startswith("/mnt/"):
+        truenas_keep(None)                             # an old one would put it back where it was
+        return ("TrueNAS updates remove it. To keep it, install it on a pool instead: "
+                "sudo python3 %s --install --dir /mnt/POOL/FOLDER" % program)
+    python = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else os.path.realpath(sys.executable)
+    line = "%s -I %s --install --dir %s --port %d%s" % (
+        python, program, os.path.dirname(program), port, " --listen " + listen if listen else "")
+    if truenas_keep(line):
+        return "TrueNAS starts it again after an update (System, Advanced Settings, Init/Shutdown Scripts: %s)." % TRUENAS_NOTE
+    return ("To keep it after TrueNAS updates, add this in TrueNAS under System, Advanced Settings, "
+            "Init/Shutdown Scripts, as a Command run at Post Init: " + line)
 
 
 def remove_ports():
@@ -2876,21 +3038,20 @@ def remove_ports():
 
 def uninstall():
     need_root("--uninstall")
-    port = installed_port()
+    port, program = installed_port(), installed_program()
     command("systemctl", "disable", "--now", NAME)
     remove_ports()
-    for path in (UNIT, INSTALLED):
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-    try:
-        os.rmdir(os.path.dirname(INSTALLED))
-    except OSError:
-        pass
+    forget(UNIT)
+    left = ""
+    if os.path.dirname(program) in PLACES:
+        forget(program)
+    elif os.path.exists(program):                      # a folder of someone's choosing
+        left = " The program is still in %s." % os.path.dirname(program)
+    if truenas() and not truenas_keep(None):
+        left += " Remove its Init/Shutdown Script (%s) in TrueNAS too." % TRUENAS_NOTE
     command("systemctl", "daemon-reload")
     done = firewall(port, False) if port else ""
-    print("omnitop-agent is removed." + (" " + done if done else ""))
+    print("omnitop-agent is removed." + (" " + done if done else "") + left)
     return 0
 
 
@@ -3408,6 +3569,8 @@ def main():
     ap.add_argument("--listen", default="", help="an address to listen on (default all)")
     ap.add_argument("--install", action="store_true", help="start with the system (systemd; launchd on a Mac)")
     ap.add_argument("--replace", action="store_true", help="with --install: stop cpugraph-agent if it has the port")
+    ap.add_argument("--dir", default="", help="with --install: the folder to put the program in "
+                    "(default %s, or the first of %s that can be written)" % (PLACES[0], ", ".join(PLACES[1:])))
     ap.add_argument("--uninstall", action="store_true", help="remove the installed agent")
     ap.add_argument("--ports-helper", action="store_true", help=argparse.SUPPRESS)   # the omnitop-agent-ports service
     ap.add_argument("--check", action="store_true", help="see whether it works on this machine, and stop")
@@ -3421,8 +3584,10 @@ def main():
         return check()
     if args.ports_helper:
         return ports_helper(args.port or DEFAULT_PORT)
+    if args.dir and (MAC or not args.install):
+        raise SystemExit("--dir is for --install, on Linux.")
     if args.install:
-        return (mac_install if MAC else install)(args.port, args.listen, args.replace)
+        return mac_install(args.port, args.listen, args.replace) if MAC else install(args.port, args.listen, args.replace, args.dir)
     if args.uninstall:
         return mac_uninstall() if MAC else uninstall()
     return run(args.listen, args.port or DEFAULT_PORT)

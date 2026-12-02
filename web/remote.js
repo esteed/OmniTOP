@@ -586,6 +586,7 @@ function rHelp() {
       step('Come back here and choose <b>Test connection</b>.') +
       '</ol><p class="rnote">No sudo there, or no Python (a minimal Debian, say)? Sign in as root (<code>su -</code>), ' +
       '<code>apt install python3</code> if it\'s missing, and run the same command without <code>sudo</code>.</p>' +
+      '<p class="rnote">TrueNAS? Copy it to a pool, and add <code>--dir /mnt/POOL/omnitop-agent</code>: then it\'s kept across TrueNAS updates.</p>' +
       '<p class="rnote">To remove it: <code>sudo python3 omnitop-agent.py --uninstall</code></p>';
   } else {
     html = `<h3>${n && !n.replace ? 'Updating' : 'Installing'} the agent on Windows</h3>` +

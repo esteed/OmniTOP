@@ -6,6 +6,11 @@
 // its label. Then bars for the average I/O size and queue depth, and two stacked bars,
 // latency (reads, writes) and busy time (reading, writing), each part named.
 //
+// The lines show each sample as the server measured it, and a label's number is where its line
+// ends: the latest sample. So are busy time and queue depth. Latency and I/O size are the latest
+// operations' (the newest sample that had any, within DK.recent seconds). Nothing is averaged
+// over seconds: that would trail the lines, most plainly when the disk slows down.
+//
 // A label's dot hides its line or shows it again. A click on its name shows that measure
 // by process instead: a stacked graph of the four processes that did the most of it, named
 // inside the graph, and the rest together as Other (perfmon "procio" events).
@@ -15,7 +20,7 @@
 //   5 ms per read   6 ms per write   7 queue depth   8 busy % reading
 // Uses perf.js's samples and drawing. Every top-level name here starts with dk or DK.
 // ---------------------------------------------------------------------------
-const DK = { head: 22, label: 148, reach: 44, bar: 62, stack: 132, gap: 14, smooth: 1, numbers: 3, bars: 5, min: 300, max: 460,
+const DK = { head: 22, label: 148, reach: 44, bar: 62, stack: 132, gap: 14, recent: 1, min: 300, max: 460,
   row: 27, tight: 15, dot: 15, procs: 4, keep: 330, split: 10 };
 const dkOne = () => 1;
 // Averages are of what happened, not of the samples: latency counts each operation the same.
@@ -115,34 +120,34 @@ const dkQueue = v => (v >= 100 ? Math.round(v) : v >= 10 ? v.toFixed(1) : v.toFi
 const DK_FORMAT = { bytes: pBytes, iops: v => `${dkIops(v)} IOPS`, ms: dkMs, busy: v => `${v.toFixed(1)}%` };
 const DK_TOP = { bytes: pAxisBytes, iops: v => `${dkIops(v).replace(/\.0+(?=k|M|$)/, '')} IOPS`, ms: v => `${trim2(v)} ms`, busy: () => '100% busy' };
 
-// The average over the last seconds: what happened, over how many. null if nothing did.
-function dkAverage(ring, seconds, { num, den }) {
-  let k = ring.after(pp.tEnd) - 1, a = 0, b = 0;
-  if (k < 0) return null;
-  const from = ring.T(k) - seconds;
-  for (; k >= 0 && ring.T(k) > from; k--) { a += num(ring, k); b += den(ring, k); }
-  return b > 1e-9 ? a / b : null;
-}
-
-// What a line shows at sample k: the average over DK.smooth seconds up to it. null if nothing happened.
-function dkAt(ring, k, { num, den }) {
+// What happened in the `seconds` up to sample k (at least that sample): averaged over what was done,
+// so latency counts each operation the same. null if nothing was.
+function dkOver(ring, k, seconds, { num, den }) {
   let a = 0, b = 0;
-  for (let j = k, from = ring.T(k) - DK.smooth; j >= 0 && ring.T(j) > from; j--) { a += num(ring, j); b += den(ring, j); }
-  return b > 1e-6 ? Math.max(0, a / b) : null;
+  for (let j = k, from = ring.T(k) - seconds; j >= 0 && (j === k || ring.T(j) > from); j--) { a += num(ring, j); b += den(ring, j); }
+  return b > 1e-9 ? Math.max(0, a / b) : null;
 }
 
-// The same for every sample [from, to), over DK.smooth seconds up to each.
-function dkTrail(ring, from, to, { num, den }) {
-  const out = new Float32Array(Math.max(0, to - from));
-  let j = from, a = 0, b = 0;
-  while (j > 0 && ring.T(j - 1) > ring.T(from) - DK.smooth) j--;
-  for (let k = j; k < from; k++) { a += num(ring, k); b += den(ring, k); }
-  for (let i = from; i < to; i++) {
-    a += num(ring, i);
-    b += den(ring, i);
-    while (ring.T(j) <= ring.T(i) - DK.smooth) { a -= num(ring, j); b -= den(ring, j); j++; }
-    out[i - from] = b > 1e-6 ? Math.max(0, a / b) : 0;
+// What a line shows at sample k: that sample, as the server measured it over its interval. null if nothing happened.
+const dkAt = (ring, k, q) => dkOver(ring, k, 0, q);
+
+// The newest sample up to now, where the lines end; -1 if none.
+const dkNow = ring => ring.after(pp.tEnd) - 1;
+
+// The latest operations' figure, for latency and I/O size: the newest sample that had any, within DK.recent seconds of
+// sample k, so that a few operations now and then aren't shown as none in between. null if there were none.
+function dkRecent(ring, k, { num, den }) {
+  for (let j = k, from = ring.T(k) - DK.recent; j >= 0 && (j === k || ring.T(j) > from); j--) {
+    const b = den(ring, j);
+    if (b > 1e-9) return Math.max(0, num(ring, j) / b);
   }
+  return null;
+}
+
+// What the lines show for every sample [from, to): each sample's figure, 0 where nothing happened.
+function dkTrail(ring, from, to, q) {
+  const out = new Float32Array(Math.max(0, to - from));
+  for (let k = from; k < to; k++) out[k - from] = dkAt(ring, k, q) || 0;
   return out;
 }
 
@@ -151,7 +156,8 @@ function dkTrail(ring, from, to, { num, den }) {
 // ---------------------------------------------------------------------------
 function dkDash(on) { pctx.setLineDash(on ? [5, 3] : []); }
 
-// A line of smoothed values: every one when sparse, the mean of each pixel column when dense.
+// A line of the samples: every one when sparse, the mean of each pixel column when dense (and then on
+// to the newest sample, so it ends where the number by its label says).
 function dkLine(ring, v, from, to, p, span, top) {
   const g = pctx, per = p.w / span, right = p.x + p.w, bottom = p.y + p.h - 1, scale = (p.h - 2) / top;
   const X = k => right - (pp.tEnd - ring.T(k)) * per, Y = x => bottom - Math.min(x, top) * scale;
@@ -169,6 +175,7 @@ function dkLine(ring, v, from, to, p, span, top) {
       n++;
     }
     if (n) at(col + 0.5, Y(sum / n));
+    at(X(to - 1), Y(v[to - from - 1]));
   }
   return to > from ? Y(v[to - from - 1]) : bottom;
 }
@@ -194,23 +201,23 @@ function dkPanel(s, item, ring, p, span) {
     else ends = dkGraph(s, item, ring, g, span, from, to, off, series.includes(hot) ? hot : null, series);
     dkLabels(s, item, ring, g, ends, mine ? null : series.includes(hot) ? hot : null, off, id, mine ? proc : null, series);
   });
-  const bx = right - barsW, live = ring && ring.n && pLive(s), b = { y: plot.y, h: plot.h };
-  const size = live ? dkAverage(ring, DK.bars, DK_SIZE) : null, queue = live ? dkAverage(ring, DK.bars, DK_QUEUE) : null;
+  const bx = right - barsW, k = ring ? dkNow(ring) : -1, live = k >= 0 && pLive(s), b = { y: plot.y, h: plot.h };
+  const size = live ? dkRecent(ring, k, DK_SIZE) : null, queue = live ? dkAt(ring, k, DK_QUEUE) : null;
   dkSizeBar({ ...b, x: bx, w: DK.bar }, size);
   dkQueueBar({ ...b, x: bx + DK.bar + DK.gap, w: DK.bar }, queue, ring, from, to);
-  const avg = q => (live ? dkAverage(ring, DK.bars, q) : null);
   let most = 0;                                    // the latency scale: what the last while needed
   if (ring && to > from) {
     const r = dkTrail(ring, from, to, DK_LAT[0]), w = dkTrail(ring, from, to, DK_LAT[1]);
     for (let i = 0; i < r.length; i++) most = Math.max(most, r[i] + w[i]);
   }
-  const lat = DK_LAT.map(q => ({ key: q.key, name: q.name.replace(' latency', 's'), value: avg(q) }));
+  const lat = DK_LAT.map(q => ({ key: q.key, name: q.name.replace(' latency', 's'), value: live ? dkRecent(ring, k, q) : null }));
   const latTop = niceCeil(Math.max(DK_LEAST.ms, most * 1.1, lat.reduce((t, x) => t + (x.value || 0), 0) * 1.1));
-  dkStack({ ...b, x: bx + 2 * (DK.bar + DK.gap), w: DK.stack }, 'Latency', lat, latTop, dkMs, live ? '' : '--');
-  const busy = DK_BUSY.map(q => ({ key: q.key, name: q.name.replace('Busy ', '').replace(/^./, c => c.toUpperCase()), value: avg(q) }));
+  dkStack({ ...b, x: bx + 2 * (DK.bar + DK.gap), w: DK.stack }, 'Latency', lat, latTop, dkMs, live ? '' : '--', false, DK_LATEST_IO);
+  const busy = DK_BUSY.map(q => ({ key: q.key, name: q.name.replace('Busy ', '').replace(/^./, c => c.toUpperCase()),
+                                   value: live ? dkAt(ring, k, q) : null }));
   const total = busy.reduce((t, x) => t + (x.value || 0), 0);
   dkStack({ ...b, x: bx + 2 * (DK.bar + DK.gap) + DK.stack + DK.gap, w: DK.stack }, 'Busy', busy, 100, v => `${v.toFixed(1)}%`,
-          live ? `${total.toFixed(1)}%` : '--', true);
+          live ? `${total.toFixed(1)}%` : '--', true, DK_NOW);
 }
 
 // One graph's lines (series). Returns where each ends, for the lines to their labels.
@@ -275,11 +282,11 @@ function dkMarks(s, item, ring, plot, span, lines, from, to, tops, series) {
 // by process, or, when it already does, all of them again.
 function dkLabels(s, item, ring, plot, ends, hot, off, id, proc, series) {
   const n = series.length, x = plot.x + plot.w + DK.reach, two = plot.h >= n * DK.row - 4;
-  const step = plot.h / n, live = ring && ring.n && pLive(s);
+  const step = plot.h / n, k = ring ? dkNow(ring) : -1, live = k >= 0 && pLive(s);
   series.forEach((q, i) => {
     const color = dkColors[q.key], shelf = Math.round(plot.y + step * (i + 1) - (step - (two ? DK.row : DK.tight)) / 2) - 1.5;
     const hidden = off.has(q.key), chosen = proc === q.key;
-    const v = live ? dkAverage(ring, DK.numbers, q) : null;
+    const v = live ? dkAt(ring, k, q) : null;   // where its line ends
     const value = v == null ? '--' : DK_FORMAT[q.unit](v);
     pctx.globalAlpha = pDim * (proc ? (chosen ? 1 : 0.45) : hidden ? 0.35 : hot && hot !== q.key ? 0.3 : 1);
     pctx.strokeStyle = color;
@@ -325,8 +332,11 @@ function dkLabels(s, item, ring, plot, ends, hot, off, id, proc, series) {
   pctx.globalAlpha = pAlpha = pDim;
 }
 
+// What the bars' captions say they show
+const DK_NOW = 'now', DK_LATEST_IO = 'latest I/O';
+
 // An upright bar with its name above, its value below, and ticks beside it. at: 0 to 1.
-function dkBar(b, name, value, at, color, ticks, caption = `${DK.bars} s average`, captionColor = T.muted) {
+function dkBar(b, name, value, at, color, ticks, caption = DK_NOW, captionColor = T.muted) {
   const tx = 27, top = b.y + 18, bottom = b.y + b.h - 32, h = Math.max(10, bottom - top), bx = b.x + tx, bw = b.w - tx;
   pText(name, b.x + b.w, b.y + 10, 11.5, T.ink, 600, 'right');
   dkTicks(bx, bw, bottom, h, ticks);
@@ -359,8 +369,8 @@ function dkTicks(bx, bw, bottom, h, ticks) {
 
 // Parts stacked in one bar, a gap between each, each named beside it with a line to its part:
 // parts [{ key, name, value }]. total: what's written at the top of the stack ('' for nothing);
-// under the bar, the seconds averaged.
-function dkStack(b, name, parts, top, fmt, total, percent = false) {
+// caption: under the bar, what it shows.
+function dkStack(b, name, parts, top, fmt, total, percent = false, caption = DK_NOW) {
   const tx = 27, bw = 30, top0 = b.y + 18, bottom = b.y + b.h - 32, h = Math.max(10, bottom - top0), bx = b.x + tx;
   pText(name, bx, b.y + 10, 11.5, T.ink, 600, 'left');
   dkTicks(bx, bw, bottom, h, [0, 0.25, 0.5, 0.75, 1].map(f => [f, percent ? `${Math.round(top * f)}` : trim2(top * f)]));
@@ -402,7 +412,7 @@ function dkStack(b, name, parts, top, fmt, total, percent = false) {
     pText(x.name, lx + 9, sy - 6, 10.5, T.ink, 600, 'left', room);
     pText(x.value == null ? 'no I/O' : fmt(x.value), lx + 9, sy + 5.5, 10.5, T.ink2, 400, 'left', room);
   });
-  pText(`${DK.bars} s average`, bx + bw, bottom + 15, 9.5, T.muted, 400, 'right');
+  pText(caption, bx + bw, bottom + 15, 9.5, T.muted, 400, 'right');
 }
 
 // Places for labels that want to be at `want` (each), at least `gap` apart, inside [lo, hi], in the same order (bottom up).
@@ -420,7 +430,7 @@ function dkSizeBar(b, v) {
   while (v > top) top *= 4;
   const log = x => Math.log2(Math.max(512, x) / 512) / Math.log2(top / 512), ticks = [];
   for (let x = 4096; x <= top; x *= 4) ticks.push([log(x), x >= 1048576 ? `${x / 1048576}M` : `${x / 1024}K`]);
-  dkBar(b, 'I/O size', v == null ? 'no I/O' : dkSize(v), v == null ? 0 : log(v), dkColors.size, ticks);
+  dkBar(b, 'I/O size', v == null ? 'no I/O' : dkSize(v), v == null ? 0 : log(v), dkColors.size, ticks, DK_LATEST_IO);
 }
 
 function dkQueueBar(b, v, ring, from, to) {
@@ -452,7 +462,7 @@ function dkProcData(s, item, ring, span, q) {
   const value = (x, r) => {
     if (!est) return r[q.proc] || 0;
     const bytes = x.rows.reduce((t, o) => t + (o[q.bytes] || 0), 0), k = ring ? nearest(ring, x.t) : -1;
-    const disk = k >= 0 ? dkAt(ring, k, q) || 0 : 0;
+    const disk = k >= 0 ? dkOver(ring, k, 1, q) || 0 : 0;   // processes' figures are each a second's
     return bytes > 0 ? disk * (r[q.bytes] || 0) / bytes : 0;
   };
   const sums = new Map();
@@ -560,23 +570,23 @@ function dkProcTip(p, t) {
     `<div class="faint">${ago < 1 ? 'now' : `${Math.round(ago)} s ago`}${d.est ? ' · estimated from each process\'s bytes' : ''}</div>`;
 }
 
-// What it all was at a moment: what the lines show there (each the last DK.smooth seconds), not
-// the one sample under the pointer, which between bursts of I/O is mostly nothing.
+// What it all was at a moment: the sample under the pointer, as the lines show it there; latency and
+// I/O size as the bars would have shown them then (the latest I/O).
 function dkTip(p, t) {
   const ring = p.ring, k = nearest(ring, t);
   if (k < 0) return `<div class="head">${esc(p.item.name)}</div><div class="faint">No samples yet</div>`;
   const ago = Math.max(0, pp.tEnd - ring.T(k)), off = dkOff(p.s, p.item);
-  const row = q => {
-    const v = dkAt(ring, k, q);
+  const row = (q, f = dkAt) => {
+    const v = f(ring, k, q);
     return `<div><span class="sw" style="background:${dkColors[q.key]};border:0"></span>${q.name} <b>${v == null ? 'no I/O' : DK_FORMAT[q.unit](v)}</b></div>`;
   };
-  const size = dkAt(ring, k, DK_SIZE), queue = dkAt(ring, k, DK_QUEUE);
+  const size = dkRecent(ring, k, DK_SIZE), queue = dkAt(ring, k, DK_QUEUE);
   const shown = DK_LINES.filter(q => !off.has(q.key));
   return `<div class="head">${esc(p.item.name)} <span class="faint">${esc(p.s.info.name)}</span></div>` +
-    shown.map(row).join('') + DK_LAT.map(row).join('') + DK_BUSY.map(row).join('') +
+    shown.map(q => row(q)).join('') + DK_LAT.map(q => row(q, dkRecent)).join('') + DK_BUSY.map(q => row(q)).join('') +
     (off.size ? `<div class="faint">${off.size} hidden: click a dot to show it</div>` : '') +
     `<div class="sub">I/O size ${size == null ? '–' : dkSize(size)} · queue ${dkQueue(queue || 0)}</div>` +
-    `<div class="faint">${DK.smooth} s up to ${ago < 0.05 ? 'now' : `${ago.toFixed(ago < 10 ? 1 : 0)} s ago`}</div>`;
+    `<div class="faint">${ago < 0.05 ? 'now' : `${ago.toFixed(ago < 10 ? 1 : 0)} s ago`}</div>`;
 }
 
 // A label, its dot, and the way back: what a click does.

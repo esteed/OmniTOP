@@ -19,14 +19,24 @@ not assumed.
 
 ## Overview, CPU, Disk and Network
 
-- **Overview**: the CPU's average use, the network adapters, and the memory bar with
-  its labels.
+- **Overview**: this PC's every page in small, sized to fit the window:
+  - **CPU** (its average use), **Disk** and **Network** (each drive and adapter) over time;
+  - the **GPU**: its load, memory, temperature, power and clock, and its engines over time;
+  - **Ports**: traffic in and out, how many ports are active, and the busiest ports over
+    the last second (its service, process and traffic), updated once a second, with a
+    warning while a port scan or telnet is going on;
+  - the **memory bar** along the bottom, with its labels (just the bar in a short window;
+    point at a part for what it is).
+
+  Each panel's title opens its tab. A narrower window gets two columns, then one. A
+  remote machine's Overview shows its CPU, network adapters and memory bar.
 - **CPU**: a small graph per thread, or one of their average (C).
 - **Disk**: a panel per drive letter on Windows, and per whole disk on Linux.
   - **Two graphs**, one above the other, each with a scale of its own: read and write
     throughput, then read and write IOPS; reads solid, writes dashed, each line with a line
-    to its label. The lines are smoothed over a second. Point at a label to make its line
-    stand out. A label's dot hides its line or shows it again (each disk remembers what's
+    to its label. The lines show each sample, and the number by a label is where its line
+    ends, the latest sample, so it falls the moment the disk slows down. Point at a label to
+    make its line stand out. A label's dot hides its line or shows it again (each disk remembers what's
     hidden).
   - **By process.** Click a measure's name to see which processes did it: its graph
     becomes a stack of the four processes that did the most of it over the time shown,
@@ -39,12 +49,13 @@ not assumed.
     process's bytes, and say so. A process that starts and ends between two readings (once
     a second) isn't seen on Linux.
   - **Pointing at a graph** marks the moment with a dot on each line, and the tip has what
-    the lines show there: the second up to that moment, not the one sample under the
-    pointer, which between bursts of I/O is mostly nothing.
-  - **The bars**: the average I/O size and queue depth over the last 5 seconds, then two
-    stacked bars, latency (reads and writes) and busy time (reading and writing, with the
-    total on top), each part named beside it. They're two bars because milliseconds and
-    percent can't share a scale.
+    the lines show there: the sample under the pointer.
+  - **The bars**: the I/O size and queue depth, then two stacked bars, latency (reads and
+    writes) and busy time (reading and writing, with the total on top), each part named
+    beside it. They're two bars because milliseconds and percent can't share a scale.
+    Queue depth and busy time are the latest sample (**now**); latency and I/O size are the
+    latest operations' (**latest I/O**: the newest sample that had any, within the last
+    second), so a few operations now and then don't read as none in between.
   - Latency is how long an operation took, waiting included. The queue depth is how many
     were waiting or under way. Reads and writes overlap, so the time the disk was busy is
     shared out between them by how long each took.
@@ -73,7 +84,9 @@ not assumed.
     by then.
 
 All graphs share one time axis, sampled 20 times a second by default. Every number is a
-3-second average; the lines show the samples. The amber line is the 3-second average.
+3-second average, but disks' (the latest sample, where the line ends: an average trails a
+line, most plainly when it falls); the lines show the samples. The amber line is the
+3-second average.
 Hover a graph to read its value at that moment. At 20 samples/s the graphs show a third
 of the chosen time span, so individual samples stay distinguishable.
 
@@ -134,7 +147,8 @@ Each machine runs an agent that streams its numbers:
 - **Linux machines**: the agent is one Python file,
   [omnitop-agent.py](linux/omnitop-agent.py), for Python 3.6 or later (up to 3.14). Copy
   it there and run `sudo python3 omnitop-agent.py --install`. It:
-  - copies itself to `/usr/local/lib/omnitop-agent`
+  - copies itself to `/usr/local/lib/omnitop-agent`, or where `/usr` is read-only, to
+    `/var/lib/omnitop-agent` (`--dir FOLDER` chooses another; an upgrade stays where it is)
   - adds a systemd service, **omnitop-agent**, that runs as a throwaway account with no
     rights of its own
   - adds a second one, **omnitop-agent-ports**, for the Ports page (see below)
@@ -147,6 +161,14 @@ Each machine runs an agent that streams its numbers:
   sudo. As root (`su -`), `apt install python3` if `python3 --version` finds none, and
   run `python3 omnitop-agent.py --install` without sudo. Debian runs no firewall unless
   one was set up: with your own nftables rules, let TCP port 7820 in yourself.
+
+  On **TrueNAS SCALE**, `/usr` is read-only and a TrueNAS update starts from a fresh copy
+  of the system, so an agent in `/var/lib` is gone after one. Put it on a pool instead:
+  copy it there and run `sudo python3 omnitop-agent.py --install --dir /mnt/POOL/omnitop-agent`.
+  It then adds an Init/Shutdown Script (System, Advanced Settings), **OmniTOP agent**, that
+  installs it again each time TrueNAS starts. OmniTOP's **Install** and **Update agent**
+  work there too: an agent already on a pool is updated in place, and otherwise the result
+  says how to move it to one. `--uninstall` removes the script, and leaves the file on the pool.
 - **Macs**: the same file, [omnitop-agent.py](linux/omnitop-agent.py), with the Python that
   Apple's Command Line Tools bring (if `python3 --version` offers to install them, let it).
   Copy it to the Mac (Remote Login, in System Settings, General, Sharing, lets you use
@@ -462,7 +484,8 @@ Below the graphs: its **processes** (each one's busiest engine and its share of 
 and its dedicated and shared memory), **every reading now** in words (temperature
 limits, power limit, each clock against its maximum, fan speed, PCIe link against its
 best, encoder sessions and frame rate, why clocks are held back), and each **engine**
-on its own, with its clock where the driver gives one.
+on its own, with its clock where the driver gives one. The graphs move at every sample;
+these lists change once a second, so they can be read.
 
 Where the figures come from:
 
@@ -474,15 +497,18 @@ Where the figures come from:
   own library that comes with its driver, NVML (power in watts and its limit, every
   clock and its maximum, GPU and memory controller load, encoder and decoder load and
   sessions, fan, PCIe traffic and link, performance state, why clocks are held back,
-  temperature limits). No administrator rights are needed. It's read once a second
-  while the GPU tab shows, and not at all otherwise.
+  temperature limits). No administrator rights are needed. It's read at the
+  **Samples** rate above the graphs (up to 20 times a second) while the GPU tab
+  shows, and not at all otherwise.
 - **Remote Windows PCs**: their agents' performance counters, so engines, memory and
-  processes (named by their PID). Agents from 2.1 on can do this.
+  processes (named by their PID), at the Samples rate but at most 4 times a second.
+  Agents from 2.1 on can do this.
 - **Remote Linux machines**: NVIDIA cards through `nvidia-smi` (load, memory, temperature,
   power, clocks, fan, PCIe link, encoder and decoder, performance state, why clocks are
   held back, and the processes using it for compute); AMD cards from their files under
   `/sys` (load, memory controller load, memory, temperatures, power and its cap, fan,
-  clocks, voltage, PCIe link); Intel's from theirs (clocks). Agents from 2.1 on can do this.
+  clocks, voltage, PCIe link); Intel's from theirs (clocks). At most twice a second,
+  as the agent starts `nvidia-smi` each time. Agents from 2.1 on can do this.
 - **Macs** aren't read yet.
 
 ## Run it

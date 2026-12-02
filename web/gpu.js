@@ -4,12 +4,12 @@
 // The GPU page of one machine, this PC or a remote one: for each GPU, graphs of
 // every figure it has over time (engines, load, memory, temperature, power, clocks,
 // fan, PCIe, video, voltage), its processes, and every reading now. The server
-// sends a machine's GPUs once a second while this page shows it ("gpu" events:
+// sends a machine's GPUs at the Samples rate while this page shows it ("gpu" events:
 // gpumon.py's readings). Drawn by views.js on its canvas with perf.js's graphs.
 // Every top-level name here starts with gp or GP, so none can clash with the other
 // scripts (they all share one global scope).
 // ---------------------------------------------------------------------------
-const GP = { head: 26, label: 20, chart: 104, gap: 16, colGap: 24, row: 18, listHead: 24, keep: 400 };
+const GP = { head: 26, label: 20, chart: 104, gap: 16, colGap: 24, row: 18, listHead: 24 };
 const GP_ENGINES = ['3D', 'Compute', 'Copy', 'Video decode', 'Video encode', 'Video processing'];
 // What each GPU's ring holds; "e:" ones are its engines' utilization, by type
 const GP_CH = ['util', 'memUtil', 'used', 'shared', 'temp', 'tempHot', 'memTemp', 'powerW', 'powerPct', 'clockGr',
@@ -63,14 +63,21 @@ gpReadColors();
 darkQuery.addEventListener('change', gpReadColors);
 
 // ---------------------------------------------------------------------------
-// From the server: s.gpu = { at, e, list: [latest reading of each GPU], rings: key -> PRing, seen: key -> Set }
+// From the server: s.gpu = { at, e, list: [latest reading of each GPU], rings: key -> PRing, seen: key -> Set,
+// slow: key -> the reading the lists show, slowT: when that was }
 // ---------------------------------------------------------------------------
+const GP_LIST_EVERY = 0.9;   // seconds: the processes and readings lists change about once a second, the graphs at every sample
+
 function gpOnGpu(msg) {
   const s = pStore(msg.m);
-  const g = s.gpu || (s.gpu = { at: 0, e: '', list: [], rings: new Map(), seen: new Map() });
+  const g = s.gpu || (s.gpu = { at: 0, e: '', list: [], rings: new Map(), seen: new Map(), slow: new Map(), slowT: null });
   g.at = performance.now();
   g.e = msg.e || '';
   g.list = msg.a || [];
+  if (g.slowT == null || Math.abs(msg.t - g.slowT) >= GP_LIST_EVERY || g.list.some(a => !g.slow.has(a.key))) {
+    g.slow = new Map(g.list.map(a => [a.key, a]));
+    g.slowT = msg.t;
+  }
   for (const a of g.list) {
     const seen = g.seen.get(a.key) || new Set();
     g.seen.set(a.key, seen);
@@ -104,13 +111,15 @@ function gpSection(g, a, w) {
   const charts = gpCharts(g, a), cols = gpCols(w), rows = Math.ceil(charts.length / cols);
   const two = w >= 800, half = two ? (w - GP.colGap) / 2 : w;
   const block = n => GP.listHead + (n + 1) * GP.row;   // a list's title, its header line and rows
-  const procH = block(gpProcRows(a)), readH = block(gpReadings(a).length);
-  const nodes = (a.nodes || []).length, engH = nodes ? block(nodes) : 0;
+  const l = gpSlow(g, a);                               // the lists' reading, so the page's height changes with them
+  const procH = block(gpProcRows(l)), readH = block(gpReadings(l).length);
+  const nodes = (l.nodes || []).length, engH = nodes ? block(nodes) : 0;
   const rightH = half >= 520 ? Math.max(readH, engH) : readH + engH;
   const listH = two ? Math.max(procH, rightH) : procH + rightH;
   return { charts, cols, rows, procH, h: GP.head + rows * (GP.label + GP.chart + GP.gap) + listH + GP.gap };
 }
 const gpProcRows = a => Math.max(1, (a.procs || []).length);
+const gpSlow = (g, a) => g.slow.get(a.key) || a;   // a GPU's reading as the lists show it (once a second)
 
 function gpHeight(s, w) {
   const g = s.gpu;
@@ -159,11 +168,12 @@ function gpDrawSection(s, g, a, box, span, sec) {
     const p = { x: box.x + col * (cw + GP.colGap), y: top + GP.label, w: cw, h: GP.chart };
     gpChart(s, a, ring, c, p, span, from, to);
   });
-  // Processes on the left, every reading and the engines on the right
+  // Processes on the left, every reading and the engines on the right: once a second
   const ly = box.y + GP.head + sec.rows * (GP.label + GP.chart + GP.gap);
   const two = box.w >= 800, half = two ? (box.w - GP.colGap) / 2 : box.w;
-  gpProcs(a, { x: box.x, y: ly, w: two ? half : box.w });
-  gpReadList(a, { x: two ? box.x + half + GP.colGap : box.x, y: two ? ly : ly + sec.procH, w: half });
+  const l = gpSlow(g, a);
+  gpProcs(l, { x: box.x, y: ly, w: two ? half : box.w });
+  gpReadList(l, { x: two ? box.x + half + GP.colGap : box.x, y: two ? ly : ly + sec.procH, w: half });
 }
 
 const gpGen = n => ({ 1: '1.1', 2: '2.0', 3: '3.0', 4: '4.0', 5: '5.0', 6: '6.0' }[n] || String(n));

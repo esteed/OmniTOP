@@ -4,13 +4,14 @@
 // CPU, network and disk graphs, first ported from CPU Graph 2.0
 // (github.com/esteed/CpuGraph): small graphs per CPU thread or one of them all, a
 // strip per network adapter and one per disk. All graphs share one time axis.
-// Every number is a 3-second average; the lines show the samples. Here are the
+// Every number is a 3-second average, but disks' (the latest sample, where their line
+// ends); the lines show the samples. Here are the
 // samples and the drawing; views.js and remote.js put the graphs on pages. Uses
 // the theme and helpers from app.js (T, $, esc, loadPref, savePref, perfListeners).
 // ---------------------------------------------------------------------------
 const P_INTERVALS = [50, 100, 250, 500, 1000];   // ms: 20, 10, 4, 2, 1 samples a second
 const P_SPANS = [15, 30, 60, 120, 300];          // seconds (at 20 a second the graphs show a third)
-const P_AVG = 3;                                 // seconds averaged for the amber line and every number
+const P_AVG = 3;                                 // seconds averaged for the amber line and the numbers (but disks')
 const P_CAP = 8192;                              // samples kept per machine: 409 s at 20 a second
 const P_GRID = [1, 2, 3, 5, 10, 15, 20, 30, 60, 120, 300];
 const PL = { stripGap: 4, cellGap: 3, aspect: 1.6 };
@@ -87,6 +88,10 @@ class PRing {
     const from = this.T(k) - P_AVG;
     for (; k >= 0 && this.T(k) > from; k--) { s += this.V(c, k); n++; }
     return n ? s / n : null;
+  }
+  last(c, tEnd) {   // the newest sample up to tEnd: where the line ends; null if none
+    const k = this.after(tEnd) - 1;
+    return k < 0 ? null : this.V(c, k);
   }
 }
 
@@ -242,8 +247,8 @@ function pText(str, x, y, size, color, weight = 400, align = 'left', maxW = 0) {
 function pWidth(str, size, weight = 400) { pFont(size, weight); return pctx.measureText(str).width; }
 
 // "20 samples/s · last 20 s · numbers are 3-second averages"  ...  note
-function drawTopBar(left, right, base, span, extra = '', note = '', noteColor = '') {
-  const info = [pRate(), `last ${pSpanLabel(span)}`, extra, 'numbers are 3-second averages'].filter(Boolean).join('  ·  ');
+function drawTopBar(left, right, base, span, extra = '', numbers = 'numbers are 3-second averages', note = '', noteColor = '') {
+  const info = [pRate(), `last ${pSpanLabel(span)}`, extra, numbers].filter(Boolean).join('  ·  ');
   if (pp.paused) { note = 'PAUSED  –  press Space to resume'; noteColor = PC.warn; }
   const noteW = note ? Math.min(pWidth(note, 12.5), (right - left) * 0.6) : 0;
   if (note) pText(note, right, base, 12.5, noteColor || PC.warn, 400, 'right', noteW);
@@ -518,9 +523,10 @@ function drawDiskStrip(s, item, ring, p, span) {
   const live = stripLive(s, item, ring);
   const full = item.size ? `${pBytesSize(item.used)} of ${pBytesSize(item.size)} used (${Math.round(100 * item.used / item.size)}%)` : '';
   const axis = [`scale ${pAxisBytes(yMax)}`, item.detail, full].filter(Boolean).join('  ·  ');
-  stripLabels(p, item.name, axis, `R ${live ? pBytes(ring.avg(1, pp.tEnd)) : '--'}`, PC.read,
-              `W ${live ? pBytes(ring.avg(2, pp.tEnd)) : '--'}`, PC.write,
-              live ? `${pPct(ring.avg(0, pp.tEnd))} busy` : null);
+  // the latest sample, where the lines end: an average would trail them, most plainly when it slows down
+  stripLabels(p, item.name, axis, `R ${live ? pBytes(ring.last(1, pp.tEnd)) : '--'}`, PC.read,
+              `W ${live ? pBytes(ring.last(2, pp.tEnd)) : '--'}`, PC.write,
+              live ? `${pPct(ring.last(0, pp.tEnd))} busy` : null);
   stripProblems(p, item.status, null);
 }
 
@@ -595,7 +601,7 @@ function nearest(ring, t) {
 
 // The graph of a surface under a point on it, or null. Marks the moment there for the crosshair.
 // The moment pointed at, and the graph it's in (by machine and item key), are kept as S.hover.
-const P_NOT_GRAPHS = new Set(['disklabel', 'diskdot', 'diskback', 'netbars', 'gpulist']);   // things on the canvas that aren't graphs over time
+const P_NOT_GRAPHS = new Set(['disklabel', 'diskdot', 'diskback', 'netbars', 'gpulist', 'ovtitle', 'ovport']);   // things on the canvas that aren't graphs over time
 function plotAt(S, mx, my) {
   const p = S.plots.find(q => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + q.h);
   if (p && P_NOT_GRAPHS.has(p.kind)) { S.hover = null; return p; }

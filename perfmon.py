@@ -48,7 +48,9 @@ ECHO_MS = latency.SITE_MS     # between round trips to each site, while a Networ
 ECHO_IDLE = 5.0               # seconds the timing goes on after the page closes: a quick look back costs nothing
 ECHO_SINCE = "2.3"            # the version whose agents time Google, Microsoft and AT&T
 PROCIO_MS = 1000              # how often processes' disk I/O comes, while a Disk page shows a measure by process
-GPU_MS = 1000                 # how often a remote machine's GPU figures come, while its GPU page shows
+# A remote machine's GPU figures come at the graphs' Samples rate while its GPU page shows, but no
+# faster than this: agents send feeds every 250 ms at most, and Linux ones start nvidia-smi twice each time.
+GPU_MIN_MS = {"counters": 250, "nvidia": 500}
 PROCIO_HOLD = 30.0            # seconds a request for it lasts, unless it's made again
 PROCIO_TOP = 16               # processes sent per disk; the rest together as "(other)"
 
@@ -922,7 +924,8 @@ class RemoteAgent:
         if "counters" in self.can or "nvidia" in self.can:   # the GPU page: Windows' counters, or nvidia-smi and /sys
             if self.monitor.wants_gpu(self.machine.id):
                 spec = {"counters": gpumon.REMOTE_COUNTERS} if "counters" in self.can else gpumon.linux_feed_spec()
-                out += f"feed gpu {GPU_MS} " + json.dumps(spec, separators=(",", ":")) + "\n"
+                ms = max(interval, GPU_MIN_MS["counters" if "counters" in self.can else "nvidia"])
+                out += f"feed gpu {ms} " + json.dumps(spec, separators=(",", ":")) + "\n"
             else:
                 out += "feed gpu off\n"
         if "echo" in self.can:                             # the sites; 2.2's agents, their gateways
@@ -1740,11 +1743,10 @@ class LocalPerf:
 # ---------------------------------------------------------------------------
 
 class GpuWatch:
-    """The GPU page's figures for this PC (gpumon.LocalGpus) or the demo's machines: once a second
-    while that page shows one of them. Remote machines' come from their agents' feeds instead."""
+    """The GPU page's figures for this PC (gpumon.LocalGpus) or the demo's machines, at the graphs'
+    Samples rate while that page shows one of them. Remote machines' come from their agents' feeds instead."""
 
-    EVERY = 1.0
-    IDLE = 60.0                                            # seconds unwanted before this PC's counters are let go
+    IDLE = 60.0                                           # seconds unwanted before this PC's counters are let go
 
     def __init__(self, mon: "PerfMonitor") -> None:
         self.mon = mon
@@ -1768,14 +1770,16 @@ class GpuWatch:
         return None
 
     def _run(self) -> None:
-        while not self._stop.wait(0.0):
+        deadline = time.monotonic()
+        while not self._stop.is_set():
             began = time.monotonic()
             mid = self._target()
             if mid is None:
                 if self.local is not None and began - self.idle > self.IDLE:
                     self.local.close()
                     self.local = None
-                self._stop.wait(0.3)
+                self._stop.wait(0.1)
+                deadline = time.monotonic()
                 continue
             self.idle = began
             if self.mon.mode == "demo":
@@ -1800,7 +1804,9 @@ class GpuWatch:
                     except OSError as exc:
                         self.error = str(exc)
                 self.mon.publish_gpu("local", adapters, "" if adapters else self.error or "No GPU was found.")
-            self._stop.wait(max(0.05, self.EVERY - (time.monotonic() - began)))
+            # Absolute deadlines keep the rate steady; after a stall (or a slower rate), start afresh.
+            deadline = max(deadline + self.mon.interval / 1000, time.monotonic())
+            self._stop.wait(max(0.0, deadline - time.monotonic()))
 
 
 class PerfMonitor:
@@ -1884,9 +1890,9 @@ class PerfMonitor:
                                     separators=(",", ":")), "procio")
 
     def wants_gpu(self, mid: str) -> bool:
-        """Whether a machine's GPU figures should be sent: while its GPU page shows."""
+        """Whether a machine's GPU figures should be sent: while its GPU page shows (this PC's: or its Overview)."""
         if mid == "local":
-            return self.focus is None and self.local_page == "gpu"
+            return self.focus is None and self.local_page in ("gpu", "overview")
         return mid == self.focus and self.page == "gpu"
 
     def publish_gpu(self, mid: str, adapters: list, error: str = "") -> None:

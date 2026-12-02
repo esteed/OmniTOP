@@ -43,6 +43,8 @@ function vDraw() {
     h = Math.max(view, V.top + rows * V.netRow + (rows - 1) * V.netGap + V.margin);
   } else if (info && activeTab === 'gpu') {
     h = Math.max(view, V.top + gpHeight(s, inner) + V.margin);
+  } else if (info && activeTab === 'overview' && info.id === 'local') {
+    h = Math.max(view, V.top + voLayout(inner, view - V.top - V.margin).h + V.margin);
   } else if (info && activeTab === 'overview') {
     h = Math.max(view, V.top + V.title + 2 * V.gap + MEMBAR_FULL + Math.max(150, info.nets.length * V.stripMin) + V.margin);
   }
@@ -55,8 +57,11 @@ function vDraw() {
   if (!pLive(s)) pctx.globalAlpha = pAlpha = pDim = 0.4;
   const local = info.id === 'local', source = pp.meta && pp.meta.source === 'utility' ? 'Processor utility' : 'CPU time';
   const cpuText = local && activeTab !== 'disk' && activeTab !== 'network' && activeTab !== 'gpu' ? source : '';
-  drawTopBar(x, right, 20, span, cpuText, ...vNote(info));
-  if (activeTab === 'overview') vOverview(s, { x, y: V.top, w: inner, h: h - V.top - V.margin }, span);
+  const numbers = activeTab === 'disk' ? 'numbers are the latest sample'
+    : activeTab === 'overview' ? 'numbers are 3-second averages, disks’ the latest sample' : undefined;
+  drawTopBar(x, right, 20, span, cpuText, numbers, ...vNote(info));
+  if (activeTab === 'overview' && local) voPage(s, { x, y: V.top, w: inner, h: h - V.top - V.margin }, span);
+  else if (activeTab === 'overview') vOverview(s, { x, y: V.top, w: inner, h: h - V.top - V.margin }, span);
   else if (activeTab === 'cpu') {
     drawCpuTitle(s, x, V.top + 16, inner, info.name, info.detail);
     drawCpuGrid(s, { x, y: V.top + V.title, w: inner, h: h - V.top - V.title - V.margin }, span, pp.threads);
@@ -95,8 +100,8 @@ function vNote(info) {
 
 const vSilent = info => (info.silent && info.silent.length ? `No activity figures for ${info.silent.join(', ')}` : '');
 
-// CPU and network side by side, the memory bar below: what each machine in the list
-// shows, with room for all of it.
+// A remote machine's Overview: CPU and network side by side, the memory bar below: what
+// each machine in the list shows, with room for all of it. (This PC's is voPage's.)
 function vOverview(s, a, span) {
   const info = s.info, top = a.y + V.title;
   const graphs = a.h - V.title - 2 * V.gap - MEMBAR_FULL;
@@ -111,6 +116,189 @@ function vOverview(s, a, span) {
     pText('System memory', a.x, my + 9, 13, T.ink, 600);
     pText(info.id !== 'local' && !info.memory && pLive(s) ? info.note : pLive(s) ? 'Waiting for the first sample…' : '', a.x, my + 34, 12.5, T.ink2, 400, 'left', a.w);
   }
+}
+
+// ---------------------------------------------------------------------------
+// This PC's Overview: every page in small, sized to fit the window. CPU, disks and network
+// over time; the GPU and the busiest ports; the memory bar along the bottom. Narrower
+// windows get two columns, then one. A panel's title opens its page. (A remote machine's
+// Overview is vOverview's: CPU, network and memory.)
+// ---------------------------------------------------------------------------
+// rowMin: the least a row gets (then the page scrolls); below rowFit, the memory bar drops its labels
+const VO = { title: 22, gap: 14, colGap: 20, rowMin: 110, rowFit: 170, row: 17, sum: 18, memBar: 22 };
+
+function voLayout(w, room) {
+  const rows = w >= 1100 ? [['cpu', 'disk', 'network'], ['gpu', 'ports']]
+    : w >= 700 ? [['cpu', 'network'], ['disk', 'gpu'], ['ports']]
+      : [['cpu'], ['network'], ['disk'], ['gpu'], ['ports']];
+  const each = memH => Math.floor((room - memH - rows.length * VO.gap) / rows.length);
+  let memLook = 'labels', memH = VO.title + MEMBAR_LABELS;
+  if (each(memH) < VO.rowFit) { memLook = 'bar'; memH = VO.title + VO.memBar + 4; }   // hovering still names each part
+  const rowH = Math.max(VO.rowMin, each(memH));
+  return { rows, rowH, memH, memLook, h: rows.length * (rowH + VO.gap) + memH };
+}
+
+function voPage(s, a, span) {
+  const L = voLayout(a.w, a.h);
+  let y = a.y;
+  for (const row of L.rows) {
+    const cw = (a.w - (row.length - 1) * VO.colGap) / row.length;
+    row.forEach((k, i) => VO_PANELS[k](s, { x: a.x + i * (cw + VO.colGap), y, w: cw, h: L.rowH }, span));
+    y += L.rowH + VO.gap;
+  }
+  voMemory(s, { x: a.x, y, w: a.w, h: L.memH }, L.memLook);
+}
+
+// A panel's title, which opens its page; what it is beside it; its main figure on the right
+function voTitle(b, title, detail, value, page, valueColor = PC.line) {
+  const base = b.y + 15, tw = pWidth(title, 13, 600), vw = value ? pWidth(value, 13, 600) : 0;
+  pText(title, b.x, base, 13, T.ink, 600);
+  if (value) pText(value, b.x + b.w, base, 13, valueColor, 600, 'right');
+  if (detail) pText(detail, b.x + tw + 8, base, 12, T.muted, 400, 'left', Math.max(1, b.w - tw - 8 - vw - 14));
+  PS.plots.push({ x: b.x, y: b.y + 1, w: tw + 4, h: VO.title - 4, kind: 'ovtitle', page, title });
+}
+const voBody = (b, skip = VO.title) => ({ x: b.x, y: b.y + skip, w: b.w, h: b.h - skip });
+const voCols = (n, b) => (n > 2 && b.h / n < 34 && b.w >= 560 ? 2 : 1);   // many disks or adapters in little room
+const voNote = (b, text) => pText(text, b.x, b.y + VO.title + 16, 12.5, T.ink2, 400, 'left', b.w);
+
+const VO_PANELS = {
+  cpu(s, b, span) {
+    const v = s.cpu && pLive(s) ? s.cpu.avg(0, pp.tEnd) : null;
+    voTitle(b, 'CPU', s.info.detail || '', v == null ? '' : pPct(v), 'cpu');
+    drawCpuGrid(s, voBody(b), span, false);
+  },
+  disk(s, b, span) {
+    const n = s.info.disks.length, body = voBody(b);
+    voTitle(b, 'Disk', n > 1 ? `${n} disks` : '', '', 'disk');
+    drawStrips(s, 'disk', body, span, voCols(n, body));
+  },
+  network(s, b, span) {
+    const n = s.info.nets.length, body = voBody(b);
+    voTitle(b, 'Network', n > 1 ? `${n} adapters` : '', '', 'network');
+    drawStrips(s, 'net', body, span, voCols(n, body));
+  },
+  gpu(s, b, span) {
+    const info = s.info, g = s.gpu;
+    if (info.gpu && !info.gpu.can) { voTitle(b, 'GPU', '', '', 'gpu'); voNote(b, info.gpu.note); return; }
+    if (!g || performance.now() - g.at > 15000 || !g.list.length) {
+      voTitle(b, 'GPU', '', '', 'gpu');
+      voNote(b, g && g.list && !g.list.length && performance.now() - g.at <= 15000 ? g.e || 'No GPU was found.' : 'Waiting for GPU figures…');
+      return;
+    }
+    const a = g.list[0], ring = g.rings.get(a.key), l = gpSlow(g, a), m = l.m || {};
+    voTitle(b, 'GPU', a.name + (g.list.length > 1 ? `  ·  ${g.list.length - 1} more on its tab` : ''), gpMain(a, ring), 'gpu');
+    // Its main readings, once a second like the GPU page's lists
+    const used = l.used != null ? l.used : m.vramUsed;
+    const sum = [used != null ? `${gpGB(used)}${a.vram ? ` of ${gpGB(a.vram)}` : ''}` : '', m.temp != null ? GP_FMT.c(m.temp) : '',
+      m.powerW != null ? GP_FMT.w(m.powerW) : m.powerPct != null ? `power ${gpPct(m.powerPct)}` : '',
+      m.clockGr != null ? gpMHz(m.clockGr) : ''].filter(Boolean).join('  ·  ');
+    const roomy = b.h >= 130 && sum;
+    if (roomy) pText(sum, b.x, b.y + VO.title + 12, 12, T.ink2, 400, 'left', b.w);
+    // Its engines over time (or the first graph it has)
+    const charts = gpCharts(g, a), c = charts.find(x => x.key === 'eng') || charts[0];
+    if (!c || !ring) return;
+    const top = b.y + VO.title + (roomy ? VO.sum : 0) + GP.label;
+    const p = { x: b.x, y: top, w: b.w, h: Math.max(20, b.y + b.h - top) };
+    gpChart(s, a, ring, c, p, span, ring.after(pp.tEnd - span - 2), ring.after(pp.tEnd));
+  },
+  ports(s, b) {
+    voPorts(b);
+  },
+};
+
+// This PC's port traffic, whatever the Ports page shows: totals and the busiest ports over each second
+const VO_PORTS = { secs: 0, inB: 0, outB: 0, acc: new Map(), own: new Set(), procs: new Map(),
+                   list: [], inBps: 0, outBps: 0, active: 0, ready: false };
+localTickListeners.push(m => {
+  const P = VO_PORTS;
+  if (!(m.dt > 0)) return;
+  const own = !state.hideOwn;              // the Ports page's Hide own traffic
+  P.secs += m.dt;
+  P.inB += own ? m.in : m.in - (m.si || 0);
+  P.outB += own ? m.out : m.out - (m.so || 0);
+  const add = (p, bytes) => { if (bytes > 0) P.acc.set(p, (P.acc.get(p) || 0) + bytes); };
+  for (const [p, tl, tr, ul, ur, proc] of m.p || []) {
+    add(p, tl + tr + ul + ur);
+    if (proc) P.procs.set(p, proc);
+  }
+  if (own) for (const [p, tl, tr, ul, ur] of m.s || []) { add(p, tl + tr + ul + ur); P.own.add(p); }
+  if (P.secs < 0.95) return;               // once a second: the list, the totals and the count
+  P.list = [...P.acc].sort((x, y) => y[1] - x[1]).slice(0, 40)
+    .map(([p, bytes]) => ({ p, bps: bytes * 8 / P.secs, proc: P.procs.get(p) || (P.own.has(p) ? 'this app' : '') }));
+  P.active = P.acc.size;
+  P.inBps = P.inB * 8 / P.secs;
+  P.outBps = P.outB * 8 / P.secs;
+  P.ready = true;
+  P.acc = new Map();
+  P.own = new Set();
+  P.secs = P.inB = P.outB = 0;
+  if (P.procs.size > 5000) P.procs.clear();
+  if (activeTab === 'overview' && viewMachine() === 'local') vInvalidate();
+});
+
+const voPortName = p => (PORT_NOTES[p] ? PORT_NOTES[p][0] : state.services[p])
+  || (p >= portsLocal.dyn.start && p <= portsLocal.dyn.end ? 'ephemeral' : '');
+
+function voPorts(b) {
+  const P = VO_PORTS;
+  voTitle(b, 'Ports', P.ready ? `${P.active.toLocaleString()} active` : '', '', 'net');
+  if (P.ready) {   // in and out, on the right of the title
+    const out = `↑ ${fmtRate(P.outBps)}`, ow = pWidth(out, 12.5, 600);
+    pText(out, b.x + b.w, b.y + 15, 12.5, PC.tx, 600, 'right');
+    pText(`↓ ${fmtRate(P.inBps)}`, b.x + b.w - ow - 14, b.y + 15, 12.5, PC.rx, 600, 'right');
+  }
+  let y = b.y + VO.title;
+  const bottom = b.y + b.h;
+  const alerts = [scanLive('local') ? 'A port scan is going on: see the Ports tab' : '',
+    telLive('local') || P.list.some(r => r.p === TELNET) ? 'Telnet is in use: its passwords cross the network as plain text' : ''].filter(Boolean);
+  for (const text of alerts) {
+    pText(`⚠ ${text}`, b.x, y + 13, 12, PC.warn, 600, 'left', b.w);
+    y += VO.row;
+  }
+  if (!P.ready) { pText('Waiting for traffic…', b.x, y + 16, 12.5, T.ink2); return; }
+  if (!P.list.length) { pText('No traffic in the last second', b.x, y + 16, 12.5, T.ink2); return; }
+  // The busiest ports: a bar for each one's share of the busiest, its name, process and rate
+  const X = { port: b.x + 46, name: b.x + 56, proc: b.x + Math.max(150, b.w * 0.36), rate: b.x + b.w };
+  const wide = b.w >= 360;
+  pText('Port', X.port, y + 13, 11, T.muted, 400, 'right');
+  pText('Service', X.name, y + 13, 11, T.muted);
+  if (wide) pText('Process', X.proc, y + 13, 11, T.muted);
+  pText('Traffic', X.rate, y + 13, 11, T.muted, 400, 'right');
+  y += VO.row;
+  const fit = Math.max(0, Math.floor((bottom - y) / VO.row)), top = P.list[0].bps || 1;
+  P.list.slice(0, fit).forEach((r, i) => {
+    const ry = y + i * VO.row, alarm = r.p === TELNET;
+    pctx.globalAlpha = pAlpha = 0.16 * pDim;
+    pctx.fillStyle = PC.rx;
+    pctx.fillRect(b.x, ry + 2, Math.max(2, b.w * r.bps / top), VO.row - 3);
+    pctx.globalAlpha = pAlpha = pDim;
+    const ink = alarm ? PC.warn : T.ink;
+    pText(String(r.p), X.port, ry + 13, 12, ink, alarm ? 600 : 400, 'right');
+    pText(voPortName(r.p), X.name, ry + 13, 12, alarm ? PC.warn : T.ink2, 400, 'left', (wide ? X.proc : X.rate - 70) - X.name - 8);
+    if (wide) pText(r.proc, X.proc, ry + 13, 12, T.muted, 400, 'left', X.rate - 80 - X.proc);
+    pText(fmtRate(r.bps), X.rate, ry + 13, 12, T.ink2, 400, 'right');
+    PS.plots.push({ x: b.x, y: ry, w: b.w, h: VO.row, kind: 'ovport', row: r });
+  });
+}
+
+function voPortTip(r) {
+  const note = PORT_NOTES[r.p], name = voPortName(r.p);
+  return `<div class="head">Port ${r.p}${name ? ` · ${esc(name)}` : ''}</div>` +
+    (note ? `<div>${esc(note[1])}</div>` : '') +
+    `<div>${r.proc ? `${esc(r.proc)} · ` : ''}${fmtRate(r.bps)}</div><div class="faint">Over the last second · the Ports tab has more</div>`;
+}
+
+function voMemory(s, b, look) {
+  const own = memFor(s.info.id), r = own.last && own.last.ram;
+  let detail = '', value = '';
+  if (r && r.installed) {
+    const inUse = own.segs.reduce((t, g) => t + (IN_USE.has(g.key) ? g.bytes : 0), 0);
+    detail = `${fmtSize(inUse)} in use of ${capacity(r.installed)} GB`;
+    value = pPct(100 * inUse / r.installed);
+  }
+  voTitle(b, 'Memory', detail, value, 'mem');
+  vMem = drawMemBar(pctx, s.info.id, b.x + 6, b.y + VO.title, b.w - 12, look, vMemHover, { edge: 16, barH: VO.memBar });
+  if (!vMem) voNote(b, pLive(s) ? 'Waiting for the first sample…' : '');
 }
 
 // ---------------------------------------------------------------------------
@@ -294,8 +482,9 @@ function vHover() {
   dkHot = p && p.kind === 'disklabel' ? { id: p.id, key: p.key } : null;   // its line stands out
   const label = p && ['disklabel', 'diskdot', 'diskback'].includes(p.kind);
   const html = vMemHover ? memBarTip(viewMachine(), vMemHover) : !p ? '' : label ? dkLabelTip(p)
-    : p.kind === 'netbars' ? vBarsTip(p) : plotTip(p, vS.hover.t);
-  vS.cv.style.cursor = label ? 'pointer' : '';
+    : p.kind === 'netbars' ? vBarsTip(p) : p.kind === 'ovport' ? voPortTip(p.row)
+      : p.kind === 'ovtitle' ? `<div class="faint">Open the ${esc(p.title)} tab</div>` : plotTip(p, vS.hover.t);
+  vS.cv.style.cursor = label || (p && p.kind === 'ovtitle') ? 'pointer' : '';
   vtip.hidden = !html;
   if (html) {
     vtip.innerHTML = html;
@@ -309,6 +498,7 @@ vS.cv.addEventListener('mouseleave', () => { vLeave(); vInvalidate(); });
 // them again), and so does the way back.
 vS.cv.addEventListener('click', ev => {
   const r = vS.cv.getBoundingClientRect(), p = plotAt(vS, ev.clientX - r.left, ev.clientY - r.top);
+  if (p && p.kind === 'ovtitle') { vLeave(); go({ top: 'local', page: p.page }); return; }   // an Overview panel's title: its page
   if (!p || !['disklabel', 'diskdot', 'diskback'].includes(p.kind)) return;
   if (p.kind === 'diskdot') dkToggle(p.id, p.key);
   else if (p.kind === 'diskback') { dkProc.delete(p.id); dkProcTell(); } else dkProcToggle(p.id, p.key);
