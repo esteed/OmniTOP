@@ -523,10 +523,12 @@ function drawDiskStrip(s, item, ring, p, span) {
   const live = stripLive(s, item, ring);
   const full = item.size ? `${pBytesSize(item.used)} of ${pBytesSize(item.size)} used (${Math.round(100 * item.used / item.size)}%)` : '';
   const axis = [`scale ${pAxisBytes(yMax)}`, item.detail, full].filter(Boolean).join('  ·  ');
-  // the latest sample, where the lines end: an average would trail them, most plainly when it slows down
-  stripLabels(p, item.name, axis, `R ${live ? pBytes(ring.last(1, pp.tEnd)) : '--'}`, PC.read,
-              `W ${live ? pBytes(ring.last(2, pp.tEnd)) : '--'}`, PC.write,
-              live ? `${pPct(ring.last(0, pp.tEnd))} busy` : null);
+  // the latest sample, where the lines end: an average would trail them, most plainly when it slows down.
+  // None yet up to now (the server has just restarted, and its clock with it): '--'.
+  const [busy, read, write] = [0, 1, 2].map(c => (live ? ring.last(c, pp.tEnd) : null));
+  stripLabels(p, item.name, axis, `R ${read == null ? '--' : pBytes(read)}`, PC.read,
+              `W ${write == null ? '--' : pBytes(write)}`, PC.write,
+              busy == null ? null : `${pPct(busy)} busy`);
   stripProblems(p, item.status, null);
 }
 

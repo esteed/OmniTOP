@@ -43,10 +43,8 @@ function vDraw() {
     h = Math.max(view, V.top + rows * V.netRow + (rows - 1) * V.netGap + V.margin);
   } else if (info && activeTab === 'gpu') {
     h = Math.max(view, V.top + gpHeight(s, inner) + V.margin);
-  } else if (info && activeTab === 'overview' && info.id === 'local') {
-    h = Math.max(view, V.top + voLayout(inner, view - V.top - V.margin).h + V.margin);
   } else if (info && activeTab === 'overview') {
-    h = Math.max(view, V.top + V.title + 2 * V.gap + MEMBAR_FULL + Math.max(150, info.nets.length * V.stripMin) + V.margin);
+    h = Math.max(view, V.top + voLayout(inner, view - V.top - V.margin).h + V.margin);
   }
   startSurface(vS, w, h);
   vMem = null;
@@ -60,8 +58,7 @@ function vDraw() {
   const numbers = activeTab === 'disk' ? 'numbers are the latest sample'
     : activeTab === 'overview' ? 'numbers are 3-second averages, disks’ the latest sample' : undefined;
   drawTopBar(x, right, 20, span, cpuText, numbers, ...vNote(info));
-  if (activeTab === 'overview' && local) voPage(s, { x, y: V.top, w: inner, h: h - V.top - V.margin }, span);
-  else if (activeTab === 'overview') vOverview(s, { x, y: V.top, w: inner, h: h - V.top - V.margin }, span);
+  if (activeTab === 'overview') voPage(s, { x, y: V.top, w: inner, h: h - V.top - V.margin }, span);
   else if (activeTab === 'cpu') {
     drawCpuTitle(s, x, V.top + 16, inner, info.name, info.detail);
     drawCpuGrid(s, { x, y: V.top + V.title, w: inner, h: h - V.top - V.title - V.margin }, span, pp.threads);
@@ -78,7 +75,7 @@ function vDraw() {
     vNetPage(s, { x, y: V.top, w: inner, h: rows ? Math.min(room, most) : room }, span, cols);
   }
   pctx.globalAlpha = pAlpha = pDim = 1;
-  if (!pLive(s)) veil(info.status, { x, y: V.top, w: inner, h: activeTab === 'overview' ? 2 * V.title + Math.max(150, h - V.top - MEMBAR_FULL - 100) : view - V.top });
+  if (!pLive(s)) veil(info.status, { x, y: V.top, w: inner, h: view - V.top });
   drawCrosshair(span);
   if (vS.fading) vInvalidate();
 }
@@ -100,29 +97,11 @@ function vNote(info) {
 
 const vSilent = info => (info.silent && info.silent.length ? `No activity figures for ${info.silent.join(', ')}` : '');
 
-// A remote machine's Overview: CPU and network side by side, the memory bar below: what
-// each machine in the list shows, with room for all of it. (This PC's is voPage's.)
-function vOverview(s, a, span) {
-  const info = s.info, top = a.y + V.title;
-  const graphs = a.h - V.title - 2 * V.gap - MEMBAR_FULL;
-  const cpuW = Math.round((a.w - V.gap) * 0.42), netX = a.x + cpuW + V.gap, netW = a.w - cpuW - V.gap;
-  drawCpuTitle(s, a.x, a.y + 16, cpuW, info.name, [info.system, info.detail].filter(Boolean).join(' · '));
-  drawCpuGrid(s, { x: a.x, y: top, w: cpuW, h: graphs }, span, false);
-  pText('Network adapters', netX, a.y + 16, 12.5, T.ink2);
-  drawStrips(s, 'net', { x: netX, y: top, w: netW, h: graphs }, span);
-  const my = top + graphs + 2 * V.gap;
-  vMem = drawMemBar(pctx, info.id, a.x + 6, my, a.w - 12, 'full', vMemHover, { edge: 16 });
-  if (!vMem) {
-    pText('System memory', a.x, my + 9, 13, T.ink, 600);
-    pText(info.id !== 'local' && !info.memory && pLive(s) ? info.note : pLive(s) ? 'Waiting for the first sample…' : '', a.x, my + 34, 12.5, T.ink2, 400, 'left', a.w);
-  }
-}
-
 // ---------------------------------------------------------------------------
-// This PC's Overview: every page in small, sized to fit the window. CPU, disks and network
-// over time; the GPU and the busiest ports; the memory bar along the bottom. Narrower
-// windows get two columns, then one. A panel's title opens its page. (A remote machine's
-// Overview is vOverview's: CPU, network and memory.)
+// A machine's Overview, this PC's or a remote one's: every page in small, sized to fit the
+// window. CPU, disks and network over time; the GPU and the busiest ports; the memory bar
+// along the bottom. Narrower windows get two columns, then one. A panel's title opens its
+// page. (The server sends a remote machine's GPU and port figures while its Overview shows.)
 // ---------------------------------------------------------------------------
 // rowMin: the least a row gets (then the page scrolls); below rowFit, the memory bar drops its labels
 const VO = { title: 22, gap: 14, colGap: 20, rowMin: 110, rowFit: 170, row: 17, sum: 18, memBar: 22 };
@@ -202,16 +181,28 @@ const VO_PANELS = {
     gpChart(s, a, ring, c, p, span, ring.after(pp.tEnd - span - 2), ring.after(pp.tEnd));
   },
   ports(s, b) {
-    voPorts(b);
+    voPorts(s, b);
   },
 };
 
-// This PC's port traffic, whatever the Ports page shows: totals and the busiest ports over each second
-const VO_PORTS = { secs: 0, inB: 0, outB: 0, acc: new Map(), own: new Set(), procs: new Map(),
-                   list: [], inBps: 0, outBps: 0, active: 0, ready: false };
-localTickListeners.push(m => {
-  const P = VO_PORTS;
+// Each machine's port traffic, whatever its Ports page shows: totals and the busiest ports over each
+// second. This PC's comes all the time; a remote machine's while its Overview or its Ports page shows.
+const VO_PORTS = new Map();   // machine -> its tally
+const VO_STALE = 3000;        // ms: a list older than this is from before the page was last left
+
+function voTally(id) {
+  let P = VO_PORTS.get(id);
+  if (!P) VO_PORTS.set(id, P = { secs: 0, inB: 0, outB: 0, acc: new Map(), own: new Set(), procs: new Map(),
+                                 list: [], inBps: 0, outBps: 0, active: 0, at: -Infinity, fed: -Infinity });
+  return P;
+}
+const voReady = P => performance.now() - P.at < VO_STALE;
+
+portTickListeners.push((m, id) => {
   if (!(m.dt > 0)) return;
+  const P = voTally(id), t = performance.now();
+  if (t - P.fed > VO_STALE) { P.acc = new Map(); P.own = new Set(); P.secs = P.inB = P.outB = 0; }   // a second begun long ago
+  P.fed = t;
   const own = !state.hideOwn;              // the Ports page's Hide own traffic
   P.secs += m.dt;
   P.inB += own ? m.in : m.in - (m.si || 0);
@@ -223,40 +214,62 @@ localTickListeners.push(m => {
   }
   if (own) for (const [p, tl, tr, ul, ur] of m.s || []) { add(p, tl + tr + ul + ur); P.own.add(p); }
   if (P.secs < 0.95) return;               // once a second: the list, the totals and the count
+  const mine = id === 'local' ? 'this app' : 'its agent';
   P.list = [...P.acc].sort((x, y) => y[1] - x[1]).slice(0, 40)
-    .map(([p, bytes]) => ({ p, bps: bytes * 8 / P.secs, proc: P.procs.get(p) || (P.own.has(p) ? 'this app' : '') }));
+    .map(([p, bytes]) => ({ p, bps: bytes * 8 / P.secs, proc: P.procs.get(p) || (P.own.has(p) ? mine : '') }));
   P.active = P.acc.size;
   P.inBps = P.inB * 8 / P.secs;
   P.outBps = P.outB * 8 / P.secs;
-  P.ready = true;
+  P.at = performance.now();
   P.acc = new Map();
   P.own = new Set();
   P.secs = P.inB = P.outB = 0;
   if (P.procs.size > 5000) P.procs.clear();
-  if (activeTab === 'overview' && viewMachine() === 'local') vInvalidate();
+  if (activeTab === 'overview' && viewMachine() === id) vInvalidate();
+});
+perfMetaListeners.push(meta => {           // removed machines
+  for (const id of [...VO_PORTS.keys()]) if (id !== 'local' && !meta.machines.some(m => m.id === id)) VO_PORTS.delete(id);
 });
 
-const voPortName = p => (PORT_NOTES[p] ? PORT_NOTES[p][0] : state.services[p])
-  || (p >= portsLocal.dyn.start && p <= portsLocal.dyn.end ? 'ephemeral' : '');
+// A machine's ephemeral range, as its Ports page has it
+function voDyn(id) {
+  if (id === 'local') return portsLocal.dyn;
+  const info = portsInfo(id);
+  return info && info.ports && info.ports.dynamic ? { start: info.ports.dynamic[0], end: info.ports.dynamic[1] }
+    : info && info.os === 'linux' ? { start: 32768, end: 60999 } : { start: 49152, end: 65535 };
+}
+function voPortName(p, id) {
+  const dyn = voDyn(id);
+  return (PORT_NOTES[p] ? PORT_NOTES[p][0] : state.services[p]) || (p >= dyn.start && p <= dyn.end ? 'ephemeral' : '');
+}
 
-function voPorts(b) {
-  const P = VO_PORTS;
-  voTitle(b, 'Ports', P.ready ? `${P.active.toLocaleString()} active` : '', '', 'net');
-  if (P.ready) {   // in and out, on the right of the title
+// Why a remote machine's ports can't show, if they can't
+function voPortsCant(info) {
+  if (info.id === 'local' || !info.ports) return '';
+  if (!info.ports.can) return info.ports.note || 'Its agent doesn’t send port traffic.';
+  if (info.ports.error) return `Its agent can’t watch the network: ${info.ports.error}`;
+  return '';
+}
+
+function voPorts(s, b) {
+  const id = s.info.id, P = voTally(id), ready = voReady(P), cant = voPortsCant(s.info);
+  voTitle(b, 'Ports', ready && !cant ? `${P.active.toLocaleString()} active` : '', '', 'net');
+  if (ready && !cant) {   // in and out, on the right of the title
     const out = `↑ ${fmtRate(P.outBps)}`, ow = pWidth(out, 12.5, 600);
     pText(out, b.x + b.w, b.y + 15, 12.5, PC.tx, 600, 'right');
     pText(`↓ ${fmtRate(P.inBps)}`, b.x + b.w - ow - 14, b.y + 15, 12.5, PC.rx, 600, 'right');
   }
   let y = b.y + VO.title;
-  const bottom = b.y + b.h;
-  const alerts = [scanLive('local') ? 'A port scan is going on: see the Ports tab' : '',
-    telLive('local') || P.list.some(r => r.p === TELNET) ? 'Telnet is in use: its passwords cross the network as plain text' : ''].filter(Boolean);
+  const bottom = b.y + b.h, list = ready ? P.list : [];
+  const alerts = [scanAlert(id) ? 'A port scan is going on: see the Ports tab' : '',
+    telAlert(id) || list.some(r => r.p === TELNET) ? 'Telnet is in use: its passwords cross the network as plain text' : ''].filter(Boolean);
   for (const text of alerts) {
     pText(`⚠ ${text}`, b.x, y + 13, 12, PC.warn, 600, 'left', b.w);
     y += VO.row;
   }
-  if (!P.ready) { pText('Waiting for traffic…', b.x, y + 16, 12.5, T.ink2); return; }
-  if (!P.list.length) { pText('No traffic in the last second', b.x, y + 16, 12.5, T.ink2); return; }
+  if (cant) { pText(cant, b.x, y + 16, 12.5, T.ink2, 400, 'left', b.w); return; }
+  if (!ready) { pText(pLive(s) ? 'Waiting for traffic…' : '', b.x, y + 16, 12.5, T.ink2); return; }
+  if (!list.length) { pText('No traffic in the last second', b.x, y + 16, 12.5, T.ink2); return; }
   // The busiest ports: a bar for each one's share of the busiest, its name, process and rate
   const X = { port: b.x + 46, name: b.x + 56, proc: b.x + Math.max(150, b.w * 0.36), rate: b.x + b.w };
   const wide = b.w >= 360;
@@ -265,8 +278,8 @@ function voPorts(b) {
   if (wide) pText('Process', X.proc, y + 13, 11, T.muted);
   pText('Traffic', X.rate, y + 13, 11, T.muted, 400, 'right');
   y += VO.row;
-  const fit = Math.max(0, Math.floor((bottom - y) / VO.row)), top = P.list[0].bps || 1;
-  P.list.slice(0, fit).forEach((r, i) => {
+  const fit = Math.max(0, Math.floor((bottom - y) / VO.row)), top = list[0].bps || 1;
+  list.slice(0, fit).forEach((r, i) => {
     const ry = y + i * VO.row, alarm = r.p === TELNET;
     pctx.globalAlpha = pAlpha = 0.16 * pDim;
     pctx.fillStyle = PC.rx;
@@ -274,22 +287,22 @@ function voPorts(b) {
     pctx.globalAlpha = pAlpha = pDim;
     const ink = alarm ? PC.warn : T.ink;
     pText(String(r.p), X.port, ry + 13, 12, ink, alarm ? 600 : 400, 'right');
-    pText(voPortName(r.p), X.name, ry + 13, 12, alarm ? PC.warn : T.ink2, 400, 'left', (wide ? X.proc : X.rate - 70) - X.name - 8);
+    pText(voPortName(r.p, id), X.name, ry + 13, 12, alarm ? PC.warn : T.ink2, 400, 'left', (wide ? X.proc : X.rate - 70) - X.name - 8);
     if (wide) pText(r.proc, X.proc, ry + 13, 12, T.muted, 400, 'left', X.rate - 80 - X.proc);
     pText(fmtRate(r.bps), X.rate, ry + 13, 12, T.ink2, 400, 'right');
-    PS.plots.push({ x: b.x, y: ry, w: b.w, h: VO.row, kind: 'ovport', row: r });
+    PS.plots.push({ x: b.x, y: ry, w: b.w, h: VO.row, kind: 'ovport', row: r, id });
   });
 }
 
-function voPortTip(r) {
-  const note = PORT_NOTES[r.p], name = voPortName(r.p);
+function voPortTip(p) {
+  const r = p.row, note = PORT_NOTES[r.p], name = voPortName(r.p, p.id);
   return `<div class="head">Port ${r.p}${name ? ` · ${esc(name)}` : ''}</div>` +
     (note ? `<div>${esc(note[1])}</div>` : '') +
     `<div>${r.proc ? `${esc(r.proc)} · ` : ''}${fmtRate(r.bps)}</div><div class="faint">Over the last second · the Ports tab has more</div>`;
 }
 
 function voMemory(s, b, look) {
-  const own = memFor(s.info.id), r = own.last && own.last.ram;
+  const info = s.info, own = memFor(info.id), r = own.last && own.last.ram;
   let detail = '', value = '';
   if (r && r.installed) {
     const inUse = own.segs.reduce((t, g) => t + (IN_USE.has(g.key) ? g.bytes : 0), 0);
@@ -297,8 +310,8 @@ function voMemory(s, b, look) {
     value = pPct(100 * inUse / r.installed);
   }
   voTitle(b, 'Memory', detail, value, 'mem');
-  vMem = drawMemBar(pctx, s.info.id, b.x + 6, b.y + VO.title, b.w - 12, look, vMemHover, { edge: 16, barH: VO.memBar });
-  if (!vMem) voNote(b, pLive(s) ? 'Waiting for the first sample…' : '');
+  vMem = drawMemBar(pctx, info.id, b.x + 6, b.y + VO.title, b.w - 12, look, vMemHover, { edge: 16, barH: VO.memBar });
+  if (!vMem) voNote(b, !pLive(s) ? '' : info.id !== 'local' && !info.memory ? info.note : 'Waiting for the first sample…');
 }
 
 // ---------------------------------------------------------------------------
@@ -482,7 +495,7 @@ function vHover() {
   dkHot = p && p.kind === 'disklabel' ? { id: p.id, key: p.key } : null;   // its line stands out
   const label = p && ['disklabel', 'diskdot', 'diskback'].includes(p.kind);
   const html = vMemHover ? memBarTip(viewMachine(), vMemHover) : !p ? '' : label ? dkLabelTip(p)
-    : p.kind === 'netbars' ? vBarsTip(p) : p.kind === 'ovport' ? voPortTip(p.row)
+    : p.kind === 'netbars' ? vBarsTip(p) : p.kind === 'ovport' ? voPortTip(p)
       : p.kind === 'ovtitle' ? `<div class="faint">Open the ${esc(p.title)} tab</div>` : plotTip(p, vS.hover.t);
   vS.cv.style.cursor = label || (p && p.kind === 'ovtitle') ? 'pointer' : '';
   vtip.hidden = !html;
@@ -498,7 +511,7 @@ vS.cv.addEventListener('mouseleave', () => { vLeave(); vInvalidate(); });
 // them again), and so does the way back.
 vS.cv.addEventListener('click', ev => {
   const r = vS.cv.getBoundingClientRect(), p = plotAt(vS, ev.clientX - r.left, ev.clientY - r.top);
-  if (p && p.kind === 'ovtitle') { vLeave(); go({ top: 'local', page: p.page }); return; }   // an Overview panel's title: its page
+  if (p && p.kind === 'ovtitle') { vLeave(); go({ ...nav, page: p.page }); return; }   // an Overview panel's title: its page
   if (!p || !['disklabel', 'diskdot', 'diskback'].includes(p.kind)) return;
   if (p.kind === 'diskdot') dkToggle(p.id, p.key);
   else if (p.kind === 'diskback') { dkProc.delete(p.id); dkProcTell(); } else dkProcToggle(p.id, p.key);

@@ -26,17 +26,20 @@ not assumed.
 
 ## Overview, CPU, Disk and Network
 
-- **Overview**: this PC's every page in small, sized to fit the window:
+- **Overview**: every page of the machine in small, this PC's or a remote one's, sized to fit
+  the window:
   - **CPU** (its average use), **Disk** and **Network** (each drive and adapter) over time;
   - the **GPU**: its load, memory, temperature, power and clock, and its engines over time;
   - **Ports**: traffic in and out, how many ports are active, and the busiest ports over
     the last second (its service, process and traffic), updated once a second, with a
-    warning while a port scan or telnet is going on;
+    warning while a port scan or telnet is going on, unless you've dismissed its alert on
+    the Ports tab (it's back if the scan goes on probing);
   - the **memory bar** along the bottom, with its labels (just the bar in a short window;
     point at a part for what it is).
 
   Each panel's title opens its tab. A narrower window gets two columns, then one. A
-  remote machine's Overview shows its CPU, network adapters and memory bar.
+  remote machine's GPU and port figures come while its Overview, GPU or Ports tab shows;
+  where its agent can't send them (a Mac's, or an older agent's), the panel says why.
 - **CPU**: a small graph per thread, or one of their average (C).
 - **Disk**: a panel per drive letter on Windows, and per whole disk on Linux.
   - **Two graphs**, one above the other, each with a scale of its own: read and write
@@ -232,11 +235,12 @@ don't measure latency.
 
 **Ports of remote machines.** A remote machine's Ports page is this PC's, for that machine:
 the grids, the busiest ports, the bubbles about the processes on a pinned port, and port
-scan alerts. Its traffic comes 5 times a second, and only while its Ports page is open. Scan
+scan alerts. Its traffic comes 5 times a second, and only while its Ports page or its Overview is open. Scan
 detection runs all the time for every connected machine, whatever page is open. A scan of a
 remote machine shows on that machine's Ports page. The machine's card in the list says
 it's being scanned, and then when it was, until you click that note (or press Delete on the
-machine); the note is kept across restarts. Until you've seen the scan, the Remote tab and
+machine); the note is kept across restarts, and the scan's details with it, so the
+machine's Ports page still has them after OmniTOP has restarted or forgotten the scan. Until you've seen the scan, the Remote tab and
 the machine's Ports tab throb. White is the agent's own traffic: the stream to OmniTOP.
 What it takes on each system:
 
@@ -386,9 +390,10 @@ Agents before 2.3 send every adapter's together.
   plain text. It says whether the machine's own telnet server is in use or it's using
   another's, with whom and which program, and how much. Port 23 goes to the top of the
   list in red while there's traffic, and the tabs throb as for a scan. A remote
-  machine's card says telnet was used there until you click that note. It's watched
+  machine's card says telnet was used there until you click that note, its details kept
+  on the machine's Ports page as a scan's are. It's watched
   all the time on this PC; on a remote machine, connections accepted on port 23 always
-  count, and traffic counts while its Ports page shows. A connection refused on port 23
+  count, and traffic counts while its Ports page or its Overview shows. A connection refused on port 23
   is a probe like any other: that's for the scan alerts.
 - **Mouse:** roll the wheel (the middle button) over the grid to zoom in and out around
   the pointer, and hold the wheel down and drag to move around; dragging with the left
@@ -505,8 +510,8 @@ Where the figures come from:
   clock and its maximum, GPU and memory controller load, encoder and decoder load and
   sessions, fan, PCIe traffic and link, performance state, why clocks are held back,
   temperature limits). No administrator rights are needed. It's read at the
-  **Samples** rate above the graphs (up to 20 times a second) while the GPU tab
-  shows, and not at all otherwise.
+  **Samples** rate above the graphs (up to 20 times a second) while the GPU tab or the
+  Overview shows, and not at all otherwise. A remote machine's likewise.
 - **Remote Windows PCs**: their agents' performance counters, so engines, memory and
   processes (named by their PID), at the Samples rate but at most 4 times a second.
   Agents from 2.1 on can do this.

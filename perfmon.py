@@ -1870,8 +1870,8 @@ class PerfMonitor:
         return max(self.interval, slowest), mem
 
     def wants_ports(self, mid: str) -> bool:
-        """Whether a machine should send its traffic per port: while its Ports page shows."""
-        return mid == self.focus and self.page == "net"
+        """Whether a machine should send its traffic per port: while its Ports page or its Overview shows."""
+        return mid == self.focus and self.page in ("net", "overview")
 
     def set_procio(self, mid: str | None) -> None:
         """Send a machine's processes' disk I/O (its Disk page shows a measure by process), or nobody's."""
@@ -1890,10 +1890,10 @@ class PerfMonitor:
                                     separators=(",", ":")), "procio")
 
     def wants_gpu(self, mid: str) -> bool:
-        """Whether a machine's GPU figures should be sent: while its GPU page shows (this PC's: or its Overview)."""
+        """Whether a machine's GPU figures should be sent: while its GPU page or its Overview shows."""
         if mid == "local":
             return self.focus is None and self.local_page in ("gpu", "overview")
-        return mid == self.focus and self.page == "gpu"
+        return mid == self.focus and self.page in ("gpu", "overview")
 
     def publish_gpu(self, mid: str, adapters: list, error: str = "") -> None:
         """A machine's GPUs now (gpumon's readings), or why there are none."""

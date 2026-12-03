@@ -161,17 +161,20 @@ function connect() {
     state.connected = true;
     if (!state.mode) loadInfo();
     tellView();   // a server that has restarted doesn't know
+    scanLoad();   // and scans and telnet may have begun or ended while the stream was down
+    telLoad();
     portsNetSent.clear();
     portsNetLook(true);
     renderStatus();
   };
   es.onmessage = ev => {   // this PC's ports
     const m = JSON.parse(ev.data);
-    for (const f of localTickListeners) f(m);
+    for (const f of portTickListeners) f(m, 'local');
     if (portsOf === 'local') onTick(m);
   };
-  es.addEventListener('rports', ev => {   // a remote machine's, while its Ports page shows
+  es.addEventListener('rports', ev => {   // a remote machine's, while its Ports page or its Overview shows
     const m = JSON.parse(ev.data);
+    for (const f of portTickListeners) f(m, m.id);
     if (m.id === portsOf) onTick(m);
   });
   es.addEventListener('probe', ev => onProbe(JSON.parse(ev.data)));

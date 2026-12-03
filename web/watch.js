@@ -224,8 +224,10 @@ const scanDismissed = new Map(Object.entries(loadPref('dismissedScans') || {}));
 let scanSkew = 0;                // server clock minus this one, seconds
 const scanUnseen = new Set();    // machines a scan began on while their Ports page wasn't showing
 let scanFitDue = false;          // fit the view around the alerts when the page is next shown
-// A remote machine's card's note: machine id -> { key, at (this clock's seconds), from, ports } of its
-// latest scan, until the note is clicked; and the scans whose notes were clicked away.
+// A remote machine's card's note: machine id -> { key, at (this clock's seconds), from, ports, scan } of its
+// latest scan, until the note is clicked; and the scans whose notes were clicked away. scan is the scan's
+// details (scanSlim), kept so its Ports page still has them after the server has forgotten the scan or
+// the app has restarted.
 const scanNotes = new Map(Object.entries(loadPref('scanNotes') || {}).filter(([, n]) => n && n.key));
 const scanNoteGone = new Set(Array.isArray(loadPref('scanNotesGone')) ? loadPref('scanNotesGone') : []);
 function scanNotesSave() {
@@ -235,6 +237,16 @@ function scanNotesSave() {
 
 const scanKey = s => `${s.m}|${s.id}`;
 const scanShowing = id => activeTab === 'net' && portsOf === id;
+
+// A scan's details small enough to keep: every port that answered, then the first of the rest
+function scanSlim(s) {
+  const most = 512;
+  if (s.ports.length <= most) return s;
+  const open = s.ports.filter(x => x[2] === 'open'), rest = s.ports.filter(x => x[2] !== 'open');
+  const ports = open.concat(rest.slice(0, Math.max(0, most - open.length)))
+    .sort((a, b) => (a[1] === b[1] ? a[0] - b[0] : a[1] < b[1] ? -1 : 1));
+  return { ...s, ports };
+}
 
 function scanTake(m) {
   if (m.now) scanSkew = m.now - Date.now() / 1000;
@@ -249,7 +261,8 @@ function scanTake(m) {
     scanKnown.set(scanKey(s), s);
     const note = scanNotes.get(s.m);
     if (s.m !== 'local' && !scanNoteGone.has(scanKey(s)) && (!note || note.key === scanKey(s) || note.at < s.first - scanSkew)) {
-      scanNotes.set(s.m, { key: scanKey(s), at: s.first - scanSkew, from: s.machines === 1 ? s.remotes[0][0] : `${s.machines} machines`, ports: s.total });
+      scanNotes.set(s.m, { key: scanKey(s), at: s.first - scanSkew, from: s.machines === 1 ? s.remotes[0][0] : `${s.machines} machines`,
+                           ports: s.total, scan: scanSlim(s) });
       noted = true;
     }
   }
@@ -264,24 +277,37 @@ scanListeners.push(scanTake);
 portsListeners.push(id => {   // another machine's page: its own bubbles and alerts
   for (const p of [...bubOpenNow.keys()]) bubClose(p);
   scanUnseen.delete(id);
-  scanFitDue = [...scanKnown.values()].some(s => s.m === id && !s.ended) || telLive(id);
+  scanFitDue = scanAlert(id) || telAlert(id);
   scanRender();
 });
 
-// Scans from before this page opened (or before a reconnect).
+// The scans the server knows, each time the stream (re)connects (shell.js): those from before the
+// page opened, and how the ones under way have gone while it was away. One it no longer lists
+// ended meanwhile, or its server has restarted.
 async function scanLoad() {
   try {
-    scanTake(await (await fetch('/api/scans', { cache: 'no-store' })).json());
+    const m = await (await fetch('/api/scans', { cache: 'no-store' })).json();
+    scanTake(m);
+    const listed = new Set((m.scans || []).map(scanKey)), before = (m.now || Date.now() / 1000 + scanSkew) - 10;
+    for (const [key, s] of scanKnown) if (!s.ended && !listed.has(key) && s.last < before) s.ended = true;
+    scanRender();
   } catch { /* the stream brings new ones anyway */ }
 }
 
+// A scan's alert shows on its machine's Ports page unless it was dismissed (it's back once more probes come)
+const scanShown = s => !scanDismissed.has(scanKey(s)) || s.probes > scanDismissed.get(scanKey(s));
 const scanLive = id => [...scanKnown.values()].some(s => s.m === id && !s.ended);
+// A scan under way whose alert its Ports page shows: what the Overview and the throbbing tabs point to
+const scanAlert = id => [...scanKnown.values()].some(s => s.m === id && !s.ended && scanShown(s));
+
+// The scans and telnet sessions the remote cards' notes are about, from before a restart
+for (const [id, n] of scanNotes) if (n.scan && !scanKnown.has(n.key)) scanKnown.set(n.key, { ...n.scan, m: id, ended: true });
 
 // Which tabs throb, and which machines' cards say they were scanned.
 function scanMarkTab() {
   const shown = typeof viewMachine === 'function' ? viewMachine() : 'local';
   const top = typeof nav !== 'undefined' ? nav.top : 'local';
-  scanTab.classList.toggle('alarm', scanLive(shown) || telLive(shown) || scanUnseen.has(shown));
+  scanTab.classList.toggle('alarm', scanAlert(shown) || telAlert(shown) || scanUnseen.has(shown));
   scanTop.classList.toggle('alarm', top !== 'local' && scanUnseen.has('local'));
   const remote = [...scanUnseen].filter(id => id !== 'local' && !(top === 'remote' && id === shown));
   scanRemoteTop.classList.toggle('alarm', remote.length > 0 && !(top === 'remote' && !nav.machine));
@@ -299,8 +325,9 @@ function scanMarkTab() {
           const text = tlive ? 'Telnet in use' : `Telnet used ${bubWhen(tnote.at).replace(/\s/g, '\u00a0')}`;
           if (tel.textContent !== text) tel.textContent = text;
           tel.dataset.short = tlive ? 'Telnet' : `Telnet ${bubWhen(tnote.at)}`;
+          const tv = telKnown.get(tnote.key);
           tel.title = `${tlive ? 'Telnet is in use' : `Telnet was used ${bubWhen(tnote.at)}`} there: it sends passwords as plain text.` +
-            '\nIts Ports page has the details. Click this note to dismiss it.';
+            (tv && !telGone.has(tnote.key) ? '\nIts Ports page has the details.' : '') + '\nClick this note to dismiss it.';
         }
       }
       el.hidden = !note;
@@ -308,8 +335,11 @@ function scanMarkTab() {
       const text = live ? 'Port scan under way' :`Port scanned ${bubWhen(note.at).replace(/\s/g, ' ')}`;   // the time on one line
       if (el.textContent !== text) el.textContent = text;
       el.dataset.short = live ? 'Being scanned' : `Scanned ${bubWhen(note.at)}`;
+      const sv = scanKnown.get(note.key);
+      const where = !sv ? '' : scanShown(sv) ? '\nIts Ports page has the details.'
+        : '\nIts Ports page shows the details again with its Port scan button.';
       el.title = `${live ? 'Being port scanned' : `Port scanned ${bubWhen(note.at)}`}, from ${note.from}: ${note.ports.toLocaleString()} ports.` +
-        '\nIts Ports page has the details. Click this note to dismiss it.';
+        where + '\nClick this note to dismiss it.';
     }
   }
 }
@@ -416,9 +446,7 @@ function scanCard(s) {
 }
 
 function scanRender() {
-  const show = [...scanKnown.values()]
-    .filter(s => s.m === portsOf && (!scanDismissed.has(scanKey(s)) || s.probes > scanDismissed.get(scanKey(s))))
-    .sort((a, b) => b.first - a.first);
+  const show = [...scanKnown.values()].filter(s => s.m === portsOf && scanShown(s)).sort((a, b) => b.first - a.first);
   const tels = [...telKnown.values()].filter(v => v.m === portsOf && !telGone.has(telKey(v))).sort((a, b) => b.first - a.first);
   scanBox.innerHTML = tels.map(telCard).join('') + show.map(scanCard).join('');
   stage.classList.toggle('has-alert', show.length + tels.length > 0);
@@ -448,8 +476,6 @@ scanBox.addEventListener('click', ev => {
   scanRender();
 });
 
-scanLoad();
-
 // ---------------------------------------------------------------------------
 // Telnet alerts
 // ---------------------------------------------------------------------------
@@ -460,11 +486,15 @@ scanLoad();
 // telnet was used until that note is clicked (kept across restarts).
 const telKnown = new Map();      // machine|session id -> latest description, with its machine as .m
 const telGone = new Set(Array.isArray(loadPref('telnetGone')) ? loadPref('telnetGone') : []);   // dismissed alerts
-// A remote machine's card's note: machine id -> { key, at (this clock's seconds) } of its latest session.
+// A remote machine's card's note: machine id -> { key, at (this clock's seconds), v } of its latest session,
+// v its details, kept as a scan's are.
 const telNotes = new Map(Object.entries(loadPref('telnetNotes') || {}).filter(([, n]) => n && n.key));
 const telNoteGone = new Set(Array.isArray(loadPref('telnetNotesGone')) ? loadPref('telnetNotesGone') : []);
 const telKey = v => `${v.m}|${v.id}`;
 const telLive = id => [...telKnown.values()].some(v => v.m === id && !v.ended);
+// A session going on whose alert its Ports page shows (a dismissed one's is gone for good)
+const telAlert = id => [...telKnown.values()].some(v => v.m === id && !v.ended && !telGone.has(telKey(v)));
+for (const [id, n] of telNotes) if (n.v && !telKnown.has(n.key)) telKnown.set(n.key, { ...n.v, m: id, ended: true });
 
 function telSave() {
   savePref('telnetGone', [...telGone].slice(-100));
@@ -485,7 +515,7 @@ function telTake(m) {
     telKnown.set(key, v);
     const note = telNotes.get(v.m);
     if (v.m !== 'local' && !telNoteGone.has(key) && (!note || note.key === key || note.at < v.first - scanSkew)) {
-      telNotes.set(v.m, { key, at: v.first - scanSkew });
+      telNotes.set(v.m, { key, at: v.first - scanSkew, v });
       noted = true;
     }
   }
@@ -498,9 +528,14 @@ function telTake(m) {
 }
 telnetListeners.push(telTake);
 
+// As scanLoad, for telnet sessions
 async function telLoad() {
   try {
-    telTake(await (await fetch('/api/telnet', { cache: 'no-store' })).json());
+    const m = await (await fetch('/api/telnet', { cache: 'no-store' })).json();
+    telTake(m);
+    const listed = new Set((m.telnet || []).map(telKey)), before = (m.now || Date.now() / 1000 + scanSkew) - 10;
+    for (const [key, v] of telKnown) if (!v.ended && !listed.has(key) && v.last < before) v.ended = true;
+    scanRender();
   } catch { /* the stream brings new ones anyway */ }
 }
 
@@ -547,5 +582,4 @@ if (typeof perfMetaListeners !== 'undefined') {   // notes of machines no longer
   });
 }
 
-telLoad();
 
