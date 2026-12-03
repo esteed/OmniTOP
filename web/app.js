@@ -68,6 +68,12 @@ const dirHist = [];                   // last windowTicks [in, out, own in, own 
 let tickNo = 0;
 
 const $ = id => document.getElementById(id);
+// An element's size as laid out, not as shown: while a zoom (zoom.js) scales its page, the
+// shown size is the scaled one, and a canvas sized to that would be drawn squashed.
+function boxSize(el) {
+  const r = el.getBoundingClientRect(), w = el.offsetWidth, h = el.offsetHeight;
+  return Math.abs(r.width - w) < 1 && Math.abs(r.height - h) < 1 ? { width: r.width, height: r.height } : { width: w, height: h };
+}
 const stage = $('stage'), cv = $('cv'), ctx = cv.getContext('2d'), tip = $('tip');
 const sysListeners = [];              // memory.js: called with each memory/GPU sample
 const rmemListeners = [];             // memory.js: and with each remote machine's
@@ -609,7 +615,7 @@ function convexOverlap(a, b) {
 }
 
 function layout() {
-  const r = stage.getBoundingClientRect();
+  const r = boxSize(stage);
   if (!r.width || !r.height) return;
   const oldW = viewW, oldH = viewH;
   viewW = r.width;

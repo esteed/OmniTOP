@@ -12,9 +12,16 @@ PC's network traffic port by port.
 The app starts with its logo growing to full size as it spins in. Then the name, in big
 outlined letters, shoots in from far away out of the middle of the logo, trails streaming
 behind it, and comes to rest under it; half a second later the page shows (a click or a key
-skips it; with Windows' animation effects turned off, they just fade in). Then it opens on this PC's overview. **Esc**, or the logo, goes back there from any
-page of this PC or of a remote machine. The version is at the top right, and in the
-exe's file properties (Details).
+skips it; with Windows' animation effects turned off, they just fade in). In the desktop
+app it plays first thing, before Windows asks for administrator rights, and what's
+happening (waiting for permission, starting capture) shows under it. Then it opens on
+this PC's overview. **Esc**, or the logo, goes back there from any page of this PC or of
+a remote machine. The version is at the top right, and in the exe's file properties
+(Details).
+
+Closing the desktop app switches it off like an old TV: the picture collapses into a
+bright line across the middle, the line shrinks to a point in half a second, and the
+point flares and is gone.
 
 Beside it, three buttons pick the colors: **Auto** (light or dark, as Windows is set, and
 changing when Windows does), **Light** or **Dark**. The pick is kept for next time, and in
@@ -37,7 +44,8 @@ not assumed.
   - the **memory bar** along the bottom, with its labels (just the bar in a short window;
     point at a part for what it is).
 
-  Each panel's title opens its tab. A narrower window gets two columns, then one. A
+  Each panel's title opens its tab, zooming in: the Overview flies past as the tab grows
+  out of the panel. A narrower window gets two columns, then one. A
   remote machine's GPU and port figures come while its Overview, GPU or Ports tab shows;
   where its agent can't send them (a Mac's, or an older agent's), the panel says why.
 - **CPU**: a small graph per thread, or one of their average (C).
@@ -117,7 +125,9 @@ The **Remote** tab lists the machines with each one's operating system, average 
 network adapters and memory. From 12 machines up the graphs are smaller, and as many
 machines go to a row as fit. From 100 up it's only numbers: the CPU, and the busiest disk.
 **Show** picks one of these whatever the number. Click a machine for everything: the same
-pages as for this PC, Ports included.
+pages as for this PC, Ports included. Its Overview grows out of its card as the list flies
+past, and the back arrow beside its name zooms back out into the card, the list where you
+left it. (With Windows' animation effects turned off, the pages just change.)
 
 Under each machine's name is the IP address it's reached at (what its host name resolves
 to, if it was added by name). A machine that can't be reached gets a red X over its icon
@@ -531,7 +541,7 @@ build it yourself (see below).
 
 | | |
 |---|---|
-| `omniTop.exe` | The desktop app. Windows asks for administrator rights, then the view opens in its own window. Close the window to stop. |
+| `omniTop.exe` | The desktop app. The intro plays, Windows asks for administrator rights, then the view opens in its own window. Close the window to stop. |
 | `omniTop.exe --demo` | Simulated machines and traffic, with a port scan now and then, no administrator rights needed. |
 | `start.cmd`, `start-demo.cmd` | The same view in your browser instead, run from source (needs Python). |
 

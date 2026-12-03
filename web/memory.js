@@ -358,7 +358,7 @@ function layoutSticks(mods, top) {
 }
 
 function mlayout() {
-  const r = mstage.getBoundingClientRect();
+  const r = boxSize(mstage);
   if (!r.width || !r.height) return;
   mW = mstage.clientWidth;   // inside the scroll bar
   mH = r.height;

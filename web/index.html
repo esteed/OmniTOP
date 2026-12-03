@@ -4,10 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OmniTOP</title>
+<link rel="stylesheet" href="/intro.css">
 <link rel="stylesheet" href="/style.css">
 <script src="/theme.js"></script>
 </head>
 <body>
+<!-- intro: from here to "end of intro", the desktop app (desktop.py) also shows on a page of its own as it starts -->
 <!-- The logo, drawn once: the header and the intro use it -->
 <svg class="defs" aria-hidden="true">
   <symbol id="omt-mark" viewBox="0 0 64 64">
@@ -39,7 +41,7 @@
   </symbol>
 </svg>
 <!-- At the start: the logo grows to full size while it spins; then the name shoots in from far away, trails behind it,
-     and comes to rest under it; half a second later the page shows (style.css). The ghosts are the trails. -->
+     and comes to rest under it; half a second later the page shows (intro.css). The ghosts are the trails. -->
 <div id="intro" class="intro" aria-hidden="true">
   <div class="intro-art">
     <svg class="intro-logo" viewBox="0 0 64 64"><use href="#omt-mark"/></svg>
@@ -56,6 +58,7 @@
     </div>
   </div>
 </div>
+<!-- end of intro -->
 <header class="top">
   <button type="button" id="logo" class="logo" title="OmniTOP: back to the overview" aria-label="OmniTOP: back to the overview">
     <svg viewBox="0 0 64 64" aria-hidden="true"><use href="#omt-mark"/></svg>
@@ -376,6 +379,7 @@
 <script src="/gpu.js"></script>
 <script src="/views.js"></script>
 <script src="/remote.js"></script>
+<script src="/zoom.js"></script>
 <script src="/shell.js"></script>
 </body>
 </html>

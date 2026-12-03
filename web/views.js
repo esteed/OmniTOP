@@ -23,7 +23,7 @@ perfDrawers.push(vInvalidate);
 const vColumns = (items, w) => (w >= 1500 && items > 8 ? 3 : w >= 860 && items > 3 ? 2 : 1);
 
 function vDraw() {
-  const r = vstage.getBoundingClientRect();
+  const r = boxSize(vstage);
   if (!r.width || !r.height) return;
   const s = pm.get(viewMachine()), info = s && s.info;
   const w = vstage.clientWidth, view = r.height, x = V.margin, inner = w - 2 * V.margin, span = pVisible();
@@ -134,7 +134,7 @@ function voTitle(b, title, detail, value, page, valueColor = PC.line) {
   pText(title, b.x, base, 13, T.ink, 600);
   if (value) pText(value, b.x + b.w, base, 13, valueColor, 600, 'right');
   if (detail) pText(detail, b.x + tw + 8, base, 12, T.muted, 400, 'left', Math.max(1, b.w - tw - 8 - vw - 14));
-  PS.plots.push({ x: b.x, y: b.y + 1, w: tw + 4, h: VO.title - 4, kind: 'ovtitle', page, title });
+  PS.plots.push({ x: b.x, y: b.y + 1, w: tw + 4, h: VO.title - 4, kind: 'ovtitle', page, title, panel: { x: b.x, y: b.y, w: b.w, h: b.h } });
 }
 const voBody = (b, skip = VO.title) => ({ x: b.x, y: b.y + skip, w: b.w, h: b.h - skip });
 const voCols = (n, b) => (n > 2 && b.h / n < 34 && b.w >= 560 ? 2 : 1);   // many disks or adapters in little room
@@ -511,7 +511,7 @@ vS.cv.addEventListener('mouseleave', () => { vLeave(); vInvalidate(); });
 // them again), and so does the way back.
 vS.cv.addEventListener('click', ev => {
   const r = vS.cv.getBoundingClientRect(), p = plotAt(vS, ev.clientX - r.left, ev.clientY - r.top);
-  if (p && p.kind === 'ovtitle') { vLeave(); go({ ...nav, page: p.page }); return; }   // an Overview panel's title: its page
+  if (p && p.kind === 'ovtitle') { vLeave(); zoomGo({ ...nav, page: p.page }, zmPanelRect(p.panel)); return; }   // an Overview panel's title: into its page
   if (!p || !['disklabel', 'diskdot', 'diskback'].includes(p.kind)) return;
   if (p.kind === 'diskdot') dkToggle(p.id, p.key);
   else if (p.kind === 'diskback') { dkProc.delete(p.id); dkProcTell(); } else dkProcToggle(p.id, p.key);

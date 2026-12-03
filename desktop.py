@@ -24,6 +24,7 @@ if os.environ.get("OMNITOP_ASKPASS") == "1":   # ssh asking for a password, for 
 import argparse
 import ctypes
 import html
+import json
 import shutil
 import subprocess
 import tempfile
@@ -349,25 +350,126 @@ def can_ask() -> bool:
 # Window
 # ---------------------------------------------------------------------------
 
-LIGHT = "color-scheme: light; --bg:#fcfcfb; --text:#0b0b0b; --muted:#6b6a64; --btn:#f0efea; --bd:rgba(11,11,11,.16)"
-DARK = "color-scheme: dark; --bg:#1a1a19; --text:#f0efec; --muted:#a3a198; --btn:#2a2a28; --bd:rgba(255,255,255,.18)"
+LIGHT = ("color-scheme: light; --bg:#fcfcfb; --text:#0b0b0b; --muted:#6b6a64; --brand:#0a8f4f; --btn:#f0efea; "
+         "--bd:rgba(11,11,11,.16)")
+DARK = ("color-scheme: dark; --bg:#1a1a19; --text:#f0efec; --muted:#a3a198; --brand:#46c987; --btn:#2a2a28; "
+        "--bd:rgba(255,255,255,.18)")
+INTRO_WAIT = 8          # seconds: the most the intro can hold up asking for administrator rights
+POWER_OFF_WAIT = 1.4    # seconds: the most closing's effect can hold up closing the window
 
-PAGE = """<!doctype html><meta charset="utf-8"><style>
+# The window's first page: the intro (web/index.html's, styled by web/intro.css), and under it what's
+# happening and anything to choose. Live capture's administrator prompt waits for the intro to end,
+# and the app's page opens at the intro's last frame, so it carries straight on.
+PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><style>
 {colors}
 html, body {{ height: 100%; margin: 0 }}
 body {{ display: grid; place-items: center; background: var(--bg); color: var(--text);
        font: 15px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif }}
-.box {{ max-width: 520px; padding: 24px }}
+{intro}
+.intro {{ animation: none; cursor: default }}       /* here it stays until the app's page replaces it */
+.status {{ max-width: 520px; padding: 0 24px; text-align: center; opacity: 0; transition: opacity .3s }}
+.intro .status {{ position: absolute; left: 50%; translate: -50% 0; width: min(520px, 100vw);
+                 top: calc(50% + (var(--logo) + var(--gap) + var(--word-h)) / 2 + var(--gap) * 1.4) }}
+.status.on {{ opacity: 1 }}
 h1 {{ font-size: 18px; font-weight: 600; margin: 0 0 6px }}
 p {{ margin: 0 0 6px; color: var(--muted) }}
-.row {{ margin-top: 16px; display: flex; gap: 8px; flex-wrap: wrap }}
+.row {{ margin-top: 16px; display: flex; gap: 8px; flex-wrap: wrap; justify-content: center }}
 button {{ font: inherit; color: inherit; background: var(--btn); border: 1px solid var(--bd);
          border-radius: 6px; padding: 6px 14px; cursor: pointer }}
 button:first-child {{ font-weight: 600 }}
-</style><div class="box"><h1>{title}</h1>{body}{buttons}</div>"""
+</style></head><body{rest}>{markup}<div id="status" class="status" role="status"></div><script>
+'use strict';
+const intro = document.getElementById('intro'), words = document.getElementById('status');
+if (intro) {{                                // the words go under the intro, which they're part of
+  intro.removeAttribute('aria-hidden');
+  intro.querySelector('.intro-art').setAttribute('aria-hidden', 'true');
+  intro.append(words);
+  if (document.body.dataset.rest) intro.classList.add('rest');
+}}
+function say(html) {{
+  words.innerHTML = html;
+  words.classList.toggle('on', !!html);
+}}
+say({status});
+// Once the intro is over (or a click or a key has ended it), the app may ask for administrator rights.
+let over = false, told = false;
+function tell() {{
+  if (!over || told || !(window.pywebview && pywebview.api && pywebview.api.intro_done)) return;
+  told = true;
+  pywebview.api.intro_done();
+}}
+function end() {{ if (!over) {{ over = true; tell(); }} }}
+window.addEventListener('pywebviewready', tell);
+Promise.allSettled(document.getAnimations().map(a => a.finished)).then(end);
+function skip(ev) {{
+  if (over || !intro) return;
+  ev.preventDefault();
+  intro.classList.add('rest');
+  end();
+}}
+window.addEventListener('keydown', skip, true);
+window.addEventListener('click', skip, true);
+</script></body></html>"""
 
 BUTTONS = ('<div class="row"><button onclick="pywebview.api.try_live()">Try again</button>'
            '<button onclick="pywebview.api.show_demo()">Show simulated traffic</button></div>')
+
+# Closing, like an old TV switched off: the picture collapses into a bright line across the middle,
+# the line shrinks from both ends to a point in half a second, and the point flares and is gone.
+# It runs on whichever page is showing, so it brings everything it needs.
+POWER_OFF = r"""(() => {
+  if (document.getElementById('tv-off')) return;
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const root = document.documentElement, body = document.body, r = body.getBoundingClientRect();
+  const css = document.createElement('style');
+  css.textContent = `
+    html.tv-off { background: #000 !important; overflow: hidden !important; }
+    html.tv-off dialog { display: none !important; }
+    html.tv-off body { pointer-events: none; transform-origin: ${innerWidth / 2 - r.left}px ${innerHeight / 2 - r.top}px;
+      animation: tv-collapse 260ms linear forwards, tv-gone 1ms linear 260ms forwards; }
+    html.tv-off body::after { content: ''; position: absolute; inset: 0; z-index: 2147483647; background: #fff;
+      animation: tv-white 260ms linear forwards; }
+    #tv-off { position: fixed; inset: 0; z-index: 2147483647; pointer-events: none; }
+    #tv-off .line { position: absolute; left: 0; right: 0; top: 50%; height: 3px; margin-top: -1.5px; border-radius: 2px;
+      background: #fff; box-shadow: 0 0 6px 2px #fff, 0 0 24px 7px rgba(190, 225, 255, .7); opacity: 0;
+      animation: tv-line 500ms cubic-bezier(.5, 0, .85, .5) 250ms forwards; }
+    #tv-off .dot { position: absolute; left: 50%; top: 50%; width: 130px; height: 130px; margin: -65px 0 0 -65px;
+      border-radius: 50%; opacity: 0;
+      background: radial-gradient(circle, #fff 0 7%, rgba(255, 255, 255, .92) 13%, rgba(205, 232, 255, .5) 30%, rgba(160, 210, 255, 0) 68%);
+      animation: tv-dot 380ms cubic-bezier(.2, .7, .3, 1) 710ms forwards; }
+    @keyframes tv-collapse { 0% { transform: scale(1, 1); } 30% { transform: scale(1.005, .82); }
+      55% { transform: scale(1.012, .55); } 75% { transform: scale(1.02, .28); } 90% { transform: scale(1.026, .08); }
+      100% { transform: scale(1.03, .004); } }
+    @keyframes tv-gone { to { opacity: 0; } }
+    @keyframes tv-white { 0% { opacity: 0; } 40% { opacity: .15; } 70% { opacity: .5; } 90% { opacity: .9; } 100% { opacity: 1; } }
+    @keyframes tv-line { from { opacity: 1; transform: scaleX(1.03); } to { opacity: 1; transform: scaleX(0); } }
+    @keyframes tv-dot { 0% { opacity: 1; transform: scale(.06); } 28% { opacity: 1; transform: scale(1); }
+                        100% { opacity: 0; transform: scale(.3); } }
+    html.tv-off.still body { animation: tv-gone 300ms ease forwards; }
+    html.tv-off.still body::after, html.tv-off.still #tv-off { display: none; }`;
+  const fx = document.createElement('div');
+  fx.id = 'tv-off';
+  fx.innerHTML = '<div class="line"></div><div class="dot"></div>';
+  root.append(css, fx);
+  root.classList.add('tv-off');
+  root.classList.toggle('still', still);
+  const done = () => { try { pywebview.api.power_done(); } catch { /* the window closes anyway */ } };
+  if (still) setTimeout(done, 320);
+  else fx.querySelector('.dot').addEventListener('animationend', done);
+})();"""
+
+
+def intro_parts() -> tuple[str, str]:
+    """The intro's markup (between index.html's "intro:" and "end of intro" notes) and its style."""
+    try:
+        with open(os.path.join(server.WEB_DIR, "index.html"), encoding="utf-8") as f:
+            page = f.read()
+        with open(os.path.join(server.WEB_DIR, "intro.css"), encoding="utf-8") as f:
+            css = f.read()
+        return page[page.index("<!-- intro:"):page.index("<!-- end of intro -->")], css
+    except (OSError, ValueError):
+        return "", ""                         # the first page just says what's happening
+
 
 def show_file(path: str) -> None:
     """Open the file's folder with the file selected."""
@@ -383,16 +485,23 @@ class App:
         self.srv: server.Server | None = None
         self.busy = threading.Lock()
         self.window = None
+        self.intro = intro_parts()
+        self.first = True                       # the first page is showing, not the app's
+        self.intro_over = threading.Event()     # its intro has ended
+        self.closing_now = False                # closing's effect is under way
+        self.closed = False                     # and over: the window may close
+        self.powered_off = threading.Event()
 
     def run(self) -> int:
         import webview  # only the window process needs it
 
         self.window = webview.create_window(
-            TITLE, html=self.page("Starting…"), width=1380, height=900, min_size=(760, 560),
+            TITLE, html=self.page(""), width=1380, height=900, min_size=(760, 560),
             background_color="#1a1a19" if self.dark else "#fcfcfb")
         self.window.expose(self.try_live, self.show_demo, self.set_on_top, self.set_theme, self.save_linux_agent,
-                           self.show_program)
+                           self.show_program, self.intro_done, self.power_done)
         self.window.events.shown += lambda: dark_title_bar(self.dark)
+        self.window.events.closing += self.on_closing
         # Not private mode, so the page's settings (sample rate, hiding own
         # traffic) are still there next time.
         webview.start(self.boot, gui="edgechromium", private_mode=False,
@@ -401,16 +510,34 @@ class App:
             self.srv.shutdown()
         return 0
 
-    def page(self, title: str, *lines: str, buttons: bool = False) -> str:
-        body = "".join(f"<p>{html.escape(x)}</p>" for x in lines)
+    def page(self, status: str, rest: bool = False) -> str:
+        """The first page: the intro, playing or (rest) at its end, with `status` (HTML) under it."""
         if self.theme == "auto":
             colors = f":root {{ {LIGHT} }}\n@media (prefers-color-scheme: dark) {{ :root {{ {DARK} }} }}"
         else:
             colors = f":root {{ {DARK if self.dark else LIGHT} }}"
-        return PAGE.format(colors=colors, title=html.escape(title), body=body, buttons=BUTTONS if buttons else "")
+        markup, css = self.intro
+        return PAGE.format(colors=colors, intro=css, markup=markup, rest=' data-rest="1"' if rest else "",
+                           status=json.dumps(status).replace("</", "<\\/"))
 
     def show(self, title: str, *lines: str, buttons: bool = False) -> None:
-        self.window.load_html(self.page(title, *lines, buttons=buttons))
+        """Say what's happening, under the intro."""
+        status = (f"<h1>{html.escape(title)}</h1>" + "".join(f"<p>{html.escape(x)}</p>" for x in lines)
+                  + (BUTTONS if buttons else ""))
+        if self.first:
+            try:
+                self.window.evaluate_js(f"say({json.dumps(status)})")
+                return
+            except Exception:  # noqa: BLE001 - the page is drawn again with it instead
+                pass
+        self.first = True
+        self.window.load_html(self.page(status, rest=True))
+
+    def open_app(self, url: str) -> None:
+        """The app's page, once the intro has ended: it starts at the intro's last frame (intro.css)."""
+        self.intro_over.wait(INTRO_WAIT)
+        self.first = False
+        self.window.load_url(url + "?intro=rest")
 
     def boot(self) -> None:
         # Let the first page finish loading, or it can land after (and hide)
@@ -421,7 +548,42 @@ class App:
         elif server.is_admin():
             self.start_here("live")
         else:
+            self.intro_over.wait(INTRO_WAIT)       # Windows' prompt would hide the intro
             self.start_helper()
+
+    # The first page, when its intro has ended.
+    def intro_done(self) -> None:
+        self.intro_over.set()
+
+    # Closing: the effect first (POWER_OFF), then the window closes. Called on the window's thread,
+    # which the effect needs, so it runs on another; False keeps the window open meanwhile.
+    def on_closing(self) -> bool:
+        if self.closed:
+            return True
+        if not self.closing_now:
+            self.closing_now = True
+            threading.Thread(target=self.power_off, name="power-off", daemon=True).start()
+        return False
+
+    def power_off(self) -> None:
+        # The script waits for its answer, which a stuck page would never give: it mustn't hold up closing.
+        threading.Thread(target=self.run_power_off, daemon=True).start()
+        self.powered_off.wait(POWER_OFF_WAIT)
+        self.closed = True
+        try:
+            self.window.destroy()
+        except Exception:  # noqa: BLE001 - already gone
+            pass
+
+    def run_power_off(self) -> None:
+        try:
+            self.window.run_js(POWER_OFF)
+        except Exception:  # noqa: BLE001 - it just closes
+            self.powered_off.set()
+
+    # The effect, when it's over.
+    def power_done(self) -> None:
+        self.powered_off.set()
 
     # Called from the page's buttons. Return at once so the page's call settles
     # before the work below navigates the window away from it.
@@ -503,7 +665,7 @@ class App:
                         self.srv.shutdown()
                     self.srv = server.Server(mode, server.DEFAULT_PORT)
                     threading.Thread(target=self.srv.run, name="http", daemon=True).start()
-                self.window.load_url(self.srv.url)
+                self.open_app(self.srv.url)
             except Exception as exc:  # noqa: BLE001 - shown in the window
                 self.srv = None
                 self.show("OmniTOP couldn't start.", describe(exc), buttons=mode == "live")
@@ -535,7 +697,7 @@ class App:
             state = wait_ready(url, proc, 60)
             kernel32.CloseHandle(proc)
             if state == "ready":
-                self.window.load_url(url)
+                self.open_app(url)
                 return
             try:
                 with open(ERROR_FILE, encoding="utf-8") as f:

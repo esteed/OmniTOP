@@ -17,6 +17,7 @@ let nav = {};
 function viewMachine() { return nav.machine || 'local'; }
 
 function go(want) {
+  if (zmNow) zmNow();   // a zoom under way (zoom.js) ends at once
   const next = { ...HOME, ...want };
   if (next.top === 'local') next.machine = 'local';
   else if (!want.machine) { next.machine = null; next.page = 'remotes'; }
@@ -93,7 +94,7 @@ document.querySelector('.toptabs').addEventListener('click', ev => {
   if (b) go(b.dataset.top === 'local' ? HOME : { top: 'remote' });
 });
 $('subtabs').addEventListener('click', ev => {
-  if (ev.target.closest('#machine-back')) { go({ top: 'remote' }); return; }
+  if (ev.target.closest('#machine-back')) { const id = nav.machine; zoomGo({ top: 'remote' }, () => zmCardRect(id, true), false); return; }
   const b = ev.target.closest('.subtab');
   if (b) go({ ...nav, page: b.dataset.page });
 });
@@ -191,7 +192,7 @@ function connect() {
   es.onerror = () => { state.connected = false; renderStatus(); };
 }
 
-// The intro (index.html, style.css) ends by itself; a click or a key ends it sooner, and does nothing else.
+// The intro (index.html, intro.css) ends by itself; a click or a key ends it sooner, and does nothing else.
 // Once it has faded, it's taken away.
 {
   const intro = $('intro');

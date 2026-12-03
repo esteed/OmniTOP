@@ -50,6 +50,8 @@ function themeTellWindow() {
 }
 
 themeApply();
+// The desktop app has already played the intro on a page of its own (desktop.py): this one starts at its end (intro.css).
+if (new URLSearchParams(location.search).get('intro') === 'rest') document.documentElement.classList.add('intro-rest');
 themeWindows.addEventListener('change', themeApply);
 window.addEventListener('pywebviewready', themeTellWindow);
 document.addEventListener('DOMContentLoaded', () => {
