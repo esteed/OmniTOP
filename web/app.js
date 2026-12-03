@@ -88,9 +88,8 @@ function loadPref(k) { try { return JSON.parse(localStorage.getItem(PREF + k)); 
 function savePref(k, v) { try { localStorage.setItem(PREF + k, JSON.stringify(v)); } catch { /* not kept */ } }
 
 // ---------------------------------------------------------------------------
-// Theme
+// Theme (darkQuery: theme.js)
 // ---------------------------------------------------------------------------
-const darkQuery = matchMedia('(prefers-color-scheme: dark)');
 let T;
 function readTheme() {
   const cs = getComputedStyle(document.documentElement);

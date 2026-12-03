@@ -44,7 +44,7 @@ import sysmon
 
 # The app's version, shown in the tab bar. Raise it for each release; build.py
 # reads it from here and stamps it into the exe's file properties.
-VERSION = "2.5.2"
+VERSION = "2.8.0"
 
 # In the packaged exe the web files are unpacked next to the bundled modules.
 HERE = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
@@ -911,6 +911,7 @@ STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
           "/perf.js": ("perf.js", "text/javascript; charset=utf-8"),
           "/remote.js": ("remote.js", "text/javascript; charset=utf-8"),
           "/shell.js": ("shell.js", "text/javascript; charset=utf-8"),
+          "/theme.js": ("theme.js", "text/javascript; charset=utf-8"),
           "/views.js": ("views.js", "text/javascript; charset=utf-8"),
           "/watch.js": ("watch.js", "text/javascript; charset=utf-8"),
           "/style.css": ("style.css", "text/css; charset=utf-8")}

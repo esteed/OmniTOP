@@ -188,6 +188,21 @@ function connect() {
   es.onerror = () => { state.connected = false; renderStatus(); };
 }
 
+// The intro (index.html, style.css) ends by itself; a click or a key ends it sooner, and does nothing else.
+// Once it has faded, it's taken away.
+{
+  const intro = $('intro');
+  const up = () => intro.isConnected && !intro.classList.contains('skip');
+  intro.addEventListener('click', () => intro.classList.add('skip'));
+  window.addEventListener('keydown', ev => {
+    if (!up()) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    intro.classList.add('skip');
+  }, true);
+  intro.addEventListener('animationend', ev => { if (ev.target === intro) intro.remove(); });
+}
+
 go(HOME);
 loadInfo();
 connect();

@@ -9,9 +9,16 @@ PC's network traffic port by port.
 - **Remote** lists the [other machines](#remote-machines) you watch. Click one's icon
   for its own Overview, CPU, Disk, Network, Memory, GPU and Ports.
 
-The app opens on this PC's overview. **Esc**, or the logo, goes back there from any
+The app starts with its logo growing to full size as it spins in. Then the name, in big
+outlined letters, shoots in from far away out of the middle of the logo, trails streaming
+behind it, and comes to rest under it; half a second later the page shows (a click or a key
+skips it; with Windows' animation effects turned off, they just fade in). Then it opens on this PC's overview. **Esc**, or the logo, goes back there from any
 page of this PC or of a remote machine. The version is at the top right, and in the
 exe's file properties (Details).
+
+Beside it, three buttons pick the colors: **Auto** (light or dark, as Windows is set, and
+changing when Windows does), **Light** or **Dark**. The pick is kept for next time, and in
+the desktop app the title bar matches it.
 
 Everything comes from the machines themselves: memory size, memory modules and slots,
 the graphics card, drives and adapters, the ephemeral port range and so on are read,

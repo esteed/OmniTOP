@@ -44,6 +44,8 @@ TITLES = (TITLE, "omniTop", "Port traffic")
 FROZEN = getattr(sys, "frozen", False)
 APP_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "PortTrafficViz")
 ERROR_FILE = os.path.join(APP_DIR, "capture-error.txt")
+THEME_FILE = os.path.join(APP_DIR, "theme.txt")     # auto, light or dark: the page's last pick, to open in it
+THEMES = ("auto", "light", "dark")
 
 SYNCHRONIZE = 0x00100000
 INFINITE = 0xFFFFFFFF
@@ -113,6 +115,16 @@ def system_dark() -> bool:
             return winreg.QueryValueEx(k, "AppsUseLightTheme")[0] == 0
     except OSError:
         return False
+
+
+def saved_theme() -> str:
+    """Auto, light or dark, as last picked at the top right of the page (theme.js)."""
+    try:
+        with open(THEME_FILE, encoding="utf-8") as f:
+            choice = f.read().strip()
+    except OSError:
+        return "auto"
+    return choice if choice in THEMES else "auto"
 
 
 def app_windows(pid: int | None = None) -> list[int]:
@@ -337,9 +349,11 @@ def can_ask() -> bool:
 # Window
 # ---------------------------------------------------------------------------
 
+LIGHT = "color-scheme: light; --bg:#fcfcfb; --text:#0b0b0b; --muted:#6b6a64; --btn:#f0efea; --bd:rgba(11,11,11,.16)"
+DARK = "color-scheme: dark; --bg:#1a1a19; --text:#f0efec; --muted:#a3a198; --btn:#2a2a28; --bd:rgba(255,255,255,.18)"
+
 PAGE = """<!doctype html><meta charset="utf-8"><style>
-:root {{ color-scheme: light dark; --bg:#fcfcfb; --text:#0b0b0b; --muted:#6b6a64; --btn:#f0efea; --bd:rgba(11,11,11,.16) }}
-@media (prefers-color-scheme: dark) {{ :root {{ --bg:#1a1a19; --text:#f0efec; --muted:#a3a198; --btn:#2a2a28; --bd:rgba(255,255,255,.18) }} }}
+{colors}
 html, body {{ height: 100%; margin: 0 }}
 body {{ display: grid; place-items: center; background: var(--bg); color: var(--text);
        font: 15px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif }}
@@ -364,7 +378,8 @@ def show_file(path: str) -> None:
 class App:
     def __init__(self, demo: bool) -> None:
         self.demo = demo
-        self.dark = system_dark()
+        self.theme = saved_theme()
+        self.dark = system_dark() if self.theme == "auto" else self.theme == "dark"
         self.srv: server.Server | None = None
         self.busy = threading.Lock()
         self.window = None
@@ -375,7 +390,8 @@ class App:
         self.window = webview.create_window(
             TITLE, html=self.page("Starting…"), width=1380, height=900, min_size=(760, 560),
             background_color="#1a1a19" if self.dark else "#fcfcfb")
-        self.window.expose(self.try_live, self.show_demo, self.set_on_top, self.save_linux_agent, self.show_program)
+        self.window.expose(self.try_live, self.show_demo, self.set_on_top, self.set_theme, self.save_linux_agent,
+                           self.show_program)
         self.window.events.shown += lambda: dark_title_bar(self.dark)
         # Not private mode, so the page's settings (sample rate, hiding own
         # traffic) are still there next time.
@@ -387,7 +403,11 @@ class App:
 
     def page(self, title: str, *lines: str, buttons: bool = False) -> str:
         body = "".join(f"<p>{html.escape(x)}</p>" for x in lines)
-        return PAGE.format(title=html.escape(title), body=body, buttons=BUTTONS if buttons else "")
+        if self.theme == "auto":
+            colors = f":root {{ {LIGHT} }}\n@media (prefers-color-scheme: dark) {{ :root {{ {DARK} }} }}"
+        else:
+            colors = f":root {{ {DARK if self.dark else LIGHT} }}"
+        return PAGE.format(colors=colors, title=html.escape(title), body=body, buttons=BUTTONS if buttons else "")
 
     def show(self, title: str, *lines: str, buttons: bool = False) -> None:
         self.window.load_html(self.page(title, *lines, buttons=buttons))
@@ -438,6 +458,22 @@ class App:
             form.Invoke(Func[Type](apply))
         else:
             apply()
+
+    # The page's Auto, Light and Dark buttons (theme.js), and each time a page loads.
+    def set_theme(self, choice, dark) -> None:
+        """Match the title bar to the page's colors, and open in them next time."""
+        dark = bool(dark)
+        if dark != self.dark:
+            self.dark = dark
+            dark_title_bar(dark)
+        if choice in THEMES and choice != self.theme:
+            self.theme = choice
+            try:
+                os.makedirs(APP_DIR, exist_ok=True)
+                with open(THEME_FILE, "w", encoding="utf-8") as f:
+                    f.write(choice)
+            except OSError:
+                pass                                # it opens in Windows' colors next time, then follows
 
     # Add machine's instructions: the files the other machine needs.
     def save_linux_agent(self) -> dict:
