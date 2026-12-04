@@ -5,8 +5,8 @@
 //
 // A machine's Overview is the map of its pages, each in its panel there. From the Overview to a
 // page, the camera zooms into its panel and the page grows out of it as the Overview flies past;
-// back to the Overview, the page shrinks into its panel. From one page to another, the camera
-// pulls back out of one panel to the whole Overview and dives into the other.
+// back to the Overview, the page shrinks into its panel. From one page to another, it zooms straight
+// in: the new page grows out of the middle of the one before as that flies past.
 // The Remote list is the map of the machines: each lives in its card, and this PC in the middle.
 //
 // The camera's zoom changes by the same factor each moment (so it neither lurches nor drags), eased
@@ -15,7 +15,7 @@
 // the new view at once, and the copies and the new view do the moving; the copies go at the end.
 // Every top-level name here starts with zm or ZM: all the scripts share one global scope.
 // ---------------------------------------------------------------------------
-// ms: a zoom into or out of a panel; across: from one panel to another, out and in again.
+// ms: a zoom in or out; across: a remote machine to this PC, out into its card and in again.
 // middle: where a view has no panel of its own, it grows out of a third of the one before.
 const ZM = { ms: 640, across: 1000, frames: 48, middle: 3 };
 const zmStill = matchMedia('(prefers-reduced-motion: reduce)');
@@ -186,9 +186,10 @@ function zmRun(outer, inners, path, ms, extra, made) {
 
 // ---------------------------------------------------------------------------
 // Go to `want` (as go() takes it), zooming the way the two views are related:
-//   in:     the Overview into a page's panel; the Remote list into a machine's card, or into this PC
-//   out:    the reverse
-//   across: one page of a machine to another, over its Overview; a remote machine to this PC, over the list
+//   in:     the Overview into a page's panel; the Remote list into a machine's card, or into this PC;
+//           one page of a machine to another, out of the middle of the one before
+//   out:    the reverse of the first two
+//   across: a remote machine to this PC, over the list
 // ---------------------------------------------------------------------------
 function zoomTo(want) {
   if (zmNow) zmNow();
@@ -207,20 +208,11 @@ function zoomTo(want) {
       extra.push([bar, [{ opacity: 1 }, { opacity: 0, offset: 0.4 }, { opacity: 0 }]]);
     }
     const from = freeze(a.page);
-    let kind = 'in', R = null, map = null, RA = null, RB = null, list = null;
+    let kind = 'in', R = null, map = null, RA = null, list = null;
     if (same && a.page === 'overview') R = zmPanel(b.page);
     else if (same && b.page === 'overview') kind = 'out';
-    else if (same) {
-      kind = 'across';
-      zmAs('overview', () => {
-        vstage.scrollTop = 0;
-        vControls();
-        vDraw();
-        map = freeze('overview');
-        RA = zmPanel(a.page);
-        RB = zmPanel(b.page);
-      });
-    } else if (was === 'list') {
+    else if (same) { /* page to page: straight in, out of the middle of the one before */ }
+    else if (was === 'list') {
       if (b.machine !== 'local') R = zmCardRect(b.machine);
     } else if (will === 'list') kind = 'out';
     else if (b.machine === 'local') {             // a remote machine to this PC: by way of the list
@@ -235,13 +227,13 @@ function zoomTo(want) {
 
     let outer, inners, path, ms = ZM.ms;
     if (kind === 'across') {
-      const vA = zmView(from.rect, RA), vB = zmView(to.rect, RB || (list && zmMiddle(list, to.rect)));
+      const vA = zmView(from.rect, RA), vB = zmView(to.rect, zmMiddle(list, to.rect));
       if (vA && vB) {
         outer = map;
         inners = [{ ...from, v: vA, when: [0, 0.5] }, { ...to, v: vB, when: [0.5, 1] }];
         path = zmAcross(vA, vB);
         ms = ZM.across;
-      } else {                                    // a panel out of view: straight in from the middle
+      } else {                                    // no card to go by: straight in from the middle
         map.wrap.remove();
         kind = 'in';
       }

@@ -6,12 +6,13 @@
 /* The intro, over everything as the app starts. The logo grows from a speck to full size while it
    spins two turns, slowing to rest just as it gets there. Straight away the name shoots in from far
    away, out of the middle of the window like a ship at warp speed, the ghosts behind it its trails,
-   and comes to rest under the logo. Half a second later the page shows. It ends by itself even if
-   no script runs; a click or a key ends it sooner (shell.js). */
+   and comes to rest under the logo. A quarter of a second later the page shows: about two seconds
+   in all. It ends by itself even if no script runs; a click or a key ends it sooner (shell.js). */
 .intro {
-  --grow: 2.4s;                                   /* the logo, growing and spinning */
-  --warp: 1s;                                     /* the name, coming in */
-  --rest: 0.5s;                                   /* both at rest, before the page shows */
+  --grow: 1.2s;                                   /* the logo, growing and spinning */
+  --warp: 0.5s;                                   /* the name, coming in */
+  --rest: 0.25s;                                  /* both at rest, before the page shows */
+  --fade: 0.18s;                                  /* the intro fading, as the page shows */
   --logo: clamp(120px, 34vmin, 240px);
   --gap: calc(var(--logo) * 0.16);
   --word-w: calc(var(--logo) * 1.4);
@@ -23,7 +24,7 @@
   place-items: center;
   background: var(--bg);
   cursor: default;
-  animation: intro-out 0.35s ease calc(var(--grow) + var(--warp) + var(--rest)) forwards;
+  animation: intro-out var(--fade) ease calc(var(--grow) + var(--warp) + var(--rest)) forwards;
 }
 .intro-art { display: flex; flex-direction: column; align-items: center; gap: var(--gap); }
 .intro-logo {
@@ -48,7 +49,7 @@
 /* The trails: copies a little behind, fainter the further back, gone once they've caught up */
 .intro-word .ghost {
   --a: calc(0.62 - var(--i) * 0.07);
-  --late: calc(var(--grow) + var(--i) * 22ms);
+  --late: calc(var(--grow) + var(--i) * 11ms);
   animation: intro-warp var(--warp) linear var(--late) both,
              intro-trail var(--warp) linear var(--late) both;
 }
@@ -78,13 +79,13 @@
 @keyframes intro-out { to { opacity: 0; visibility: hidden; } }
 @keyframes intro-fade { from { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) {   /* no spinning or flying: they fade in where they rest */
-  .intro { --grow: 0.4s; --warp: 0s; }
-  .intro-logo, .intro-word svg { animation: intro-fade 0.4s ease both; }
+  .intro { --grow: 0.2s; --warp: 0s; }
+  .intro-logo, .intro-word svg { animation: intro-fade 0.2s ease both; }
   .intro-word .ghost { display: none; }
 }
 
 /* Already played: the desktop app shows the intro while it starts (desktop.py), then opens the app's
    page with ?intro=rest (theme.js marks it). The page starts on the intro's last frame and fades in. */
-html.intro-rest .intro { animation: intro-out 0.35s ease 0.1s forwards; }
+html.intro-rest .intro { animation: intro-out var(--fade) ease 0.1s forwards; }
 html.intro-rest .intro-logo, html.intro-rest .intro-word svg, .intro.rest .intro-logo, .intro.rest .intro-word svg { animation: none; }
 html.intro-rest .intro-word .ghost, .intro.rest .intro-word .ghost { display: none; }

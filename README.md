@@ -11,7 +11,8 @@ PC's network traffic port by port.
 
 The app starts with its logo growing to full size as it spins in. Then the name, in big
 outlined letters, shoots in from far away out of the middle of the logo, trails streaming
-behind it, and comes to rest under it; half a second later the page shows (a click or a key
+behind it, and comes to rest under it; a quarter of a second later the page shows, about
+two seconds in all (a click or a key
 skips it; with Windows' animation effects turned off, they just fade in). In the desktop
 app it plays first thing, before Windows asks for administrator rights, and what's
 happening (waiting for permission, starting capture) shows under it. Then it opens on
@@ -46,8 +47,8 @@ not assumed.
 
   Each panel's title opens its tab, zooming in: the Overview flies past as the tab grows
   out of the panel. Every switch zooms the same way, the Overview being the map of the
-  tabs: back to the Overview, a tab shrinks into its panel; from one tab to another, the
-  view pulls back out to the whole Overview and dives into the other tab's panel. A
+  tabs: back to the Overview, a tab shrinks into its panel; from one tab to another, it
+  zooms straight in, the new tab growing out of the middle of the one before. A
   narrower window gets two columns, then one. A
   remote machine's GPU and port figures come while its Overview, GPU or Ports tab shows;
   where its agent can't send them (a Mac's, or an older agent's), the panel says why.
