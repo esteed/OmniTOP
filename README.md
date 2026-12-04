@@ -45,7 +45,10 @@ not assumed.
     point at a part for what it is).
 
   Each panel's title opens its tab, zooming in: the Overview flies past as the tab grows
-  out of the panel. A narrower window gets two columns, then one. A
+  out of the panel. Every switch zooms the same way, the Overview being the map of the
+  tabs: back to the Overview, a tab shrinks into its panel; from one tab to another, the
+  view pulls back out to the whole Overview and dives into the other tab's panel. A
+  narrower window gets two columns, then one. A
   remote machine's GPU and port figures come while its Overview, GPU or Ports tab shows;
   where its agent can't send them (a Mac's, or an older agent's), the panel says why.
 - **CPU**: a small graph per thread, or one of their average (C).
@@ -126,8 +129,10 @@ network adapters and memory. From 12 machines up the graphs are smaller, and as 
 machines go to a row as fit. From 100 up it's only numbers: the CPU, and the busiest disk.
 **Show** picks one of these whatever the number. Click a machine for everything: the same
 pages as for this PC, Ports included. Its Overview grows out of its card as the list flies
-past, and the back arrow beside its name zooms back out into the card, the list where you
-left it. (With Windows' animation effects turned off, the pages just change.)
+past, and the back arrow beside its name (or the Remote tab) zooms back out into the card,
+the list where you left it. This PC sits in the middle of the list: Local and Remote zoom
+into it and out of it, and from a remote machine, Local goes out into its card and in again.
+(With Windows' animation effects turned off, the pages just change.)
 
 Under each machine's name is the IP address it's reached at (what its host name resolves
 to, if it was added by name). A machine that can't be reached gets a red X over its icon

@@ -134,8 +134,8 @@ button.primary:hover { background: var(--accent-2); }
 }
 .wordmark b { font-weight: 700; color: var(--brand); }
 
-/* Zooming between a summary and its page (zoom.js): the page left and the page coming, one over the
-   other, under the tabs, which stay put. Nothing takes a click until it's over. */
+/* Zooming from one view to another (zoom.js): the view left (or a still copy of it) and the view
+   coming, one over the other, under the tabs, which stay put. Nothing takes a click until it's over. */
 html.zooming, html.zooming body { overflow: hidden; }
 html.zooming .top, html.zooming .subtabs { position: relative; z-index: 20; }
 html.zooming .subtabs { background: var(--bg); }

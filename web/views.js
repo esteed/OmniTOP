@@ -511,7 +511,7 @@ vS.cv.addEventListener('mouseleave', () => { vLeave(); vInvalidate(); });
 // them again), and so does the way back.
 vS.cv.addEventListener('click', ev => {
   const r = vS.cv.getBoundingClientRect(), p = plotAt(vS, ev.clientX - r.left, ev.clientY - r.top);
-  if (p && p.kind === 'ovtitle') { vLeave(); zoomGo({ ...nav, page: p.page }, zmPanelRect(p.panel)); return; }   // an Overview panel's title: into its page
+  if (p && p.kind === 'ovtitle') { vLeave(); zoomTo({ ...nav, page: p.page }); return; }   // an Overview panel's title: into its page
   if (!p || !['disklabel', 'diskdot', 'diskback'].includes(p.kind)) return;
   if (p.kind === 'diskdot') dkToggle(p.id, p.key);
   else if (p.kind === 'diskback') { dkProc.delete(p.id); dkProcTell(); } else dkProcToggle(p.id, p.key);

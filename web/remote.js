@@ -313,7 +313,7 @@ rList.addEventListener('click', ev => {
   if (ev.target.closest('.rtel')) { telNoteDismiss(card.dataset.id); return; }      // its telnet note
   if (ev.target.closest('.rupd')) { rOpen(card.dataset.id, true); return; }         // its older agent: the form, to update it
   const id = card.dataset.id, b = ev.target.closest('[data-do]');
-  if (ev.target.closest('.rwho') || rLook === 'numbers' && !b) zoomGo({ top: 'remote', machine: id, page: 'overview' }, zmCardRect(id));
+  if (ev.target.closest('.rwho') || rLook === 'numbers' && !b) zoomTo({ top: 'remote', machine: id, page: 'overview' });
   else if (b && b.dataset.do === 'edit') rOpen(id);
   else if (b) rPost({ action: 'move', id, by: b.dataset.do === 'up' ? -1 : 1 });
 });

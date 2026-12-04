@@ -16,12 +16,19 @@ let nav = {};
 
 function viewMachine() { return nav.machine || 'local'; }
 
-function go(want) {
-  if (zmNow) zmNow();   // a zoom under way (zoom.js) ends at once
+// Where `want` leads: a remote machine with no page is its Overview; the Remote tab with no machine, the list
+function navFor(want) {
   const next = { ...HOME, ...want };
   if (next.top === 'local') next.machine = 'local';
   else if (!want.machine) { next.machine = null; next.page = 'remotes'; }
   else if (!REMOTE_PAGES.includes(next.page)) next.page = 'overview';
+  return next;
+}
+
+// Show `want` at once. (zoomTo, zoom.js, shows it with a zoom: what a click or a key does.)
+function go(want) {
+  if (zmNow) zmNow();   // a zoom under way ends at once
+  const next = navFor(want);
   const samePage = next.page === nav.page, sameMachine = next.machine === nav.machine;
   nav = next;
   activeTab = nav.page;
@@ -68,7 +75,7 @@ function goHome() {
   for (const p of [...bubOpenNow.keys()]) bubClose(p);
   resetView();
   if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
-  go(HOME);
+  zoomTo(HOME);
   vstage.scrollTop = 0;
 }
 
@@ -91,12 +98,12 @@ perfMetaListeners.push(meta => {
 
 document.querySelector('.toptabs').addEventListener('click', ev => {
   const b = ev.target.closest('.toptab');
-  if (b) go(b.dataset.top === 'local' ? HOME : { top: 'remote' });
+  if (b) zoomTo(b.dataset.top === 'local' ? HOME : { top: 'remote' });
 });
 $('subtabs').addEventListener('click', ev => {
-  if (ev.target.closest('#machine-back')) { const id = nav.machine; zoomGo({ top: 'remote' }, () => zmCardRect(id, true), false); return; }
+  if (ev.target.closest('#machine-back')) { zoomTo({ top: 'remote' }); return; }   // the back arrow: the list
   const b = ev.target.closest('.subtab');
-  if (b) go({ ...nav, page: b.dataset.page });
+  if (b) zoomTo({ ...nav, page: b.dataset.page });
 });
 function arrowKeys(list, pick) {
   return ev => {
