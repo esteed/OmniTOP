@@ -1,14 +1,15 @@
 """OmniTOP server.
 
-Counts TCP/UDP bytes per port on this machine using the
-Microsoft-Windows-Kernel-Network ETW provider (needs administrator rights)
-and streams the counts to a browser view over Server-Sent Events.
+Counts TCP/UDP bytes per port on this machine — with the
+Microsoft-Windows-Kernel-Network ETW provider on Windows, or a libpcap/BPF
+capture on macOS (both need administrator rights) — and streams the counts
+to a browser view over Server-Sent Events.
 
-    python server.py           live capture (Windows asks for elevation)
+    python server.py           live capture (asks for elevation)
     python server.py --demo    simulated traffic, no elevation needed
 
-No third-party packages: ETW is driven through ctypes, the web server is
-the standard library's http.server.
+No third-party packages: the capture is driven through ctypes, the web
+server is the standard library's http.server.
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ import queue
 import random
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -41,6 +43,9 @@ import perfmon
 import pushinstall
 import settings as app_settings
 import sysmon
+
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
 
 # The app's version, shown in the tab bar. Raise it for each release; build.py
 # reads it from here and stamps it into the exe's file properties.
@@ -247,7 +252,7 @@ class EVENT_RECORD(ctypes.Structure):
 
 # The callback receives the EVENT_RECORD address; fields are read at fixed
 # offsets because building ctypes objects per event is too slow under load.
-EVENT_RECORD_CALLBACK = ctypes.WINFUNCTYPE(None, ctypes.c_void_p)
+EVENT_RECORD_CALLBACK = (ctypes.WINFUNCTYPE if IS_WIN else ctypes.CFUNCTYPE)(None, ctypes.c_void_p)
 
 
 class EVENT_FILTER_DESCRIPTOR(ctypes.Structure):
@@ -316,6 +321,8 @@ def _sockaddr(data: bytes, off: int, length: int) -> tuple[str, int]:
 
 def check_layouts() -> None:
     """Fail fast if this Python's struct layouts don't match the Windows SDK."""
+    if not IS_WIN:
+        return
     if struct.calcsize("P") != 8:
         raise SystemExit("OmniTOP needs 64-bit Python.")
     expected = {EVENT_TRACE_PROPERTIES: 120, EVENT_TRACE_LOGFILEW: 448, EVENT_RECORD: 112,
@@ -583,6 +590,9 @@ class ProcessNames:
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
     def __init__(self) -> None:
+        self._cache: dict[int, tuple[str, float]] = {}
+        if not IS_WIN:
+            return
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         self._open = k32.OpenProcess
         self._open.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -593,12 +603,11 @@ class ProcessNames:
         self._query.restype = wintypes.BOOL
         self._close = k32.CloseHandle
         self._close.argtypes = [wintypes.HANDLE]
-        self._cache: dict[int, tuple[str, float]] = {}
 
     def get(self, pid: int) -> str:
         if pid == 0:
             return ""
-        if pid == 4:
+        if pid == 4 and IS_WIN:
             return "System"
         now = time.monotonic()
         hit = self._cache.get(pid)
@@ -609,6 +618,8 @@ class ProcessNames:
         return name
 
     def _lookup(self, pid: int) -> str:
+        if not IS_WIN:
+            return netwatch.process_name(pid)
         h = self._open(self.PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not h:
             return ""
@@ -710,9 +721,15 @@ def process_tree(roots) -> frozenset[int]:
 class Demo:
     """Simulated traffic so the view can be tried without elevation."""
 
-    PROCS = {1101: "chrome", 1102: "msedge", 1103: "Spotify", 1104: "OneDrive", 1105: "svchost",
-             1106: "ms-teams", 1107: "Code", 1108: "steam", 1109: "postgres", 4: "System",
-             1111: "OUTLOOK", 1112: "ssh", 1113: "TermService", 1114: "telnet"}
+    if IS_WIN:
+        PROCS = {1101: "chrome", 1102: "msedge", 1103: "Spotify", 1104: "OneDrive", 1105: "svchost",
+                 1106: "ms-teams", 1107: "Code", 1108: "steam", 1109: "postgres", 4: "System",
+                 1111: "OUTLOOK", 1112: "ssh", 1113: "TermService", 1114: "telnet"}
+    else:
+        PROCS = {1101: "Safari", 1102: "Google Chrome", 1103: "Spotify", 1104: "Dropbox",
+                 1105: "mdnsresponder", 1106: "FaceTime", 1107: "Code", 1108: "steam",
+                 1109: "postgres", 4: "kernel_task", 1111: "Mail", 1112: "ssh",
+                 1113: "screensharingd", 1114: "telnet"}
     TELNET_PEER = "192.168.1.40"               # the demo's telnet server, for TelnetWatch's peers
 
     # remote port, protocol, inbound bytes/s, outbound bytes/s, pid, weight
@@ -905,9 +922,9 @@ STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
           "/index.html": ("index.html", "text/html; charset=utf-8"),
           "/app.js": ("app.js", "text/javascript; charset=utf-8"),
           "/disk.js": ("disk.js", "text/javascript; charset=utf-8"),
-          "/gpu.js": ("gpu.js", "text/javascript; charset=utf-8"),
           "/dimm.js": ("dimm.js", "text/javascript; charset=utf-8"),
           "/memory.js": ("memory.js", "text/javascript; charset=utf-8"),
+          "/gpu.js": ("gpu.js", "text/javascript; charset=utf-8"),
           "/perf.js": ("perf.js", "text/javascript; charset=utf-8"),
           "/remote.js": ("remote.js", "text/javascript; charset=utf-8"),
           "/shell.js": ("shell.js", "text/javascript; charset=utf-8"),
@@ -1217,7 +1234,11 @@ OVERRIDES = {53: "dns", 3389: "rdp", 445: "smb"}
 
 
 def load_services() -> dict[int, str]:
-    path = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "drivers", "etc", "services")
+    if IS_WIN:
+        path = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32",
+                            "drivers", "etc", "services")
+    else:
+        path = "/etc/services"   # macOS ships the same IANA-style list
     out: dict[int, str] = {}
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
@@ -1235,17 +1256,33 @@ def load_services() -> dict[int, str]:
     return out
 
 
-WINDOWS_DYNAMIC = (49152, 65535)   # Windows' default ephemeral range, if this PC's can't be read
+WINDOWS_DYNAMIC = (49152, 65535)   # Windows' and macOS's ephemeral range, if the real one can't be read
+
+
+def _sysctl_int(name: str, default: int) -> int:
+    """Read one integer sysctl by name (macOS), or return the default."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    val = ctypes.c_uint32()
+    size = ctypes.c_size_t(ctypes.sizeof(val))
+    if libc.sysctlbyname(name.encode(), ctypes.byref(val), ctypes.byref(size), None, 0):
+        return default
+    return val.value
 
 
 def dynamic_ports() -> dict:
     """This PC's ephemeral (dynamic) TCP port range: {"start", "end", "read"}.
 
-    Windows hands these ports out to outgoing connections. The range can be
-    changed (netsh int ipv4 set dynamicport), so it's read rather than
-    assumed. netsh's labels are translated, so only its two numbers are used:
-    the first port, then how many.
+    The OS hands these ports out to outgoing connections. The range can be
+    changed, so it's read rather than assumed: netsh on Windows (whose labels
+    are translated, so only its two numbers are used: the first port, then
+    how many), sysctl on macOS.
     """
+    if not IS_WIN:
+        start = _sysctl_int("net.inet.ip.portrange.first", WINDOWS_DYNAMIC[0])
+        end = _sysctl_int("net.inet.ip.portrange.last", WINDOWS_DYNAMIC[1])
+        if 1 <= start <= end <= 65535:
+            return {"start": start, "end": end, "read": True}
+        return {"start": WINDOWS_DYNAMIC[0], "end": WINDOWS_DYNAMIC[1], "read": False}
     try:
         out = subprocess.run(["netsh", "interface", "ipv4", "show", "dynamicport", "tcp"],
                              capture_output=True, text=True, timeout=5,
@@ -1265,10 +1302,12 @@ def dynamic_ports() -> dict:
 # ---------------------------------------------------------------------------
 
 def is_admin() -> bool:
-    try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except OSError:
-        return False
+    if IS_WIN:
+        try:
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except OSError:
+            return False
+    return os.geteuid() == 0
 
 
 def free_port(start: int) -> int:
@@ -1302,12 +1341,48 @@ def relaunch_elevated(args) -> int:
     doesn't run as administrator.
     """
     port = free_port(args.port)
+    if not IS_WIN:
+        # macOS: osascript shows the administrator prompt and runs the server
+        # as root from the app data folder — elevated processes can't always
+        # read the user's Documents folder — with its output in a log so
+        # start-up errors can be read afterwards. nohup can't be used: in the
+        # root context the prompt's helper runs in, its detach-from-console
+        # call fails.
+        os.makedirs(app_settings.APP_DIR, exist_ok=True)
+        here = os.path.dirname(os.path.abspath(__file__))
+        for name in ("server.py", "settings.py", "sysmon.py", "perfmon.py", "gpumon.py",
+                     "netwatch.py", "pcapcap.py", "latency.py", "discover.py", "pushinstall.py"):
+            shutil.copyfile(os.path.join(here, name), os.path.join(app_settings.APP_DIR, name))
+        shutil.copytree(WEB_DIR, os.path.join(app_settings.APP_DIR, "web"), dirs_exist_ok=True)
+        os.makedirs(os.path.join(app_settings.APP_DIR, "linux"), exist_ok=True)
+        shutil.copyfile(LINUX_AGENT, os.path.join(app_settings.APP_DIR, "linux", "omnitop-agent.py"))
+        script = os.path.join(app_settings.APP_DIR, "server.py")
+        cmd = f"trap '' HUP; exec '{sys.executable}' '{script}' --port {port} --elevated </dev/null"
+        log = "/tmp/omniTop-elevated.log"
+        rc = subprocess.run(["osascript", "-e",
+                             f'do shell script "{cmd} >> {log} 2>&1 &" with administrator privileges'],
+                            capture_output=True, text=True)
+        if rc.returncode:
+            print("Live capture needs administrator rights, and elevation was cancelled or failed.")
+            print("To try the view with simulated traffic instead:  python server.py --demo")
+            return 1
+        url = f"http://127.0.0.1:{port}/"
+        print(f"Started the capture server as administrator. Waiting for {url} ...")
+        if not wait_for_server(url, 90):
+            print(f"The capture server didn't respond. Its output is in {log}.")
+            return 1
+        print(f"Running. Open {url} (stop it with:  sudo pkill -f 'server.py --port {port} --elevated').")
+        if not args.no_browser:
+            webbrowser.open(url)
+        return 0
     dest = os.path.join(os.environ.get("LOCALAPPDATA") or HERE, "PortTrafficViz")
     os.makedirs(dest, exist_ok=True)
     shutil.copy2(os.path.abspath(__file__), os.path.join(dest, "server.py"))
-    for module in ("sysmon.py", "perfmon.py", "netwatch.py"):
+    for module in ("sysmon.py", "perfmon.py", "gpumon.py", "netwatch.py"):
         shutil.copy2(os.path.join(HERE, module), os.path.join(dest, module))
     shutil.copytree(WEB_DIR, os.path.join(dest, "web"), dirs_exist_ok=True)
+    os.makedirs(os.path.join(dest, "linux"), exist_ok=True)
+    shutil.copy2(LINUX_AGENT, os.path.join(dest, "linux", "omnitop-agent.py"))
 
     shell32 = ctypes.WinDLL("shell32")
     shell32.ShellExecuteW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
@@ -1333,6 +1408,8 @@ def relaunch_elevated(args) -> int:
 
 def install_close_handler(cleanup) -> None:
     """Stop the ETW session when the console window is closed, not just on Ctrl+C."""
+    if not IS_WIN:
+        return
     handler_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
 
     def handler(_ctrl_type):
@@ -1377,7 +1454,13 @@ class Server:
             self.demo_scans = netwatch.DemoScans(self.scans)
             on_write = self._count_own_stream  # nothing captures the real stream in demo mode
         else:
-            self.source = EtwCapture(self.acc, own_port=self.port, owner_pid=owner_pid, scans=self.scans)
+            if IS_WIN:
+                self.source = EtwCapture(self.acc, own_port=self.port,
+                                         owner_pid=owner_pid, scans=self.scans)
+            else:
+                import pcapcap
+                self.source = pcapcap.PcapCapture(self.acc, own_port=self.port,
+                                                  owner_pid=owner_pid, scans=self.scans)
             self.details = netwatch.PortDetails(self.seen)
             on_write = None
         self.source.start()
@@ -1394,8 +1477,9 @@ class Server:
         self.sysmon = sysmon.SystemMonitor(self.hub, mode, ProcessNames().get)
         try:
             info = {"mode": mode, "rates": list(RATES), "host": socket.gethostname(),
-                    "version": VERSION, "agent": linux_agent_version(), "services": load_services(),
-                    "dynamic": dynamic_ports()}
+                    "version": VERSION, "agent": linux_agent_version(),
+                    "platform": "macos" if IS_MAC else ("win" if IS_WIN else sys.platform),
+                    "services": load_services(), "dynamic": dynamic_ports()}
             self.httpd = ThreadingHTTPServer(
                 ("127.0.0.1", self.port),
                 make_handler(self.hub, info, self.port, self.rate, on_write, self.perf,
@@ -1469,7 +1553,23 @@ class Server:
 
 
 def serve(args, mode: str) -> int:
+    if not IS_WIN:
+        # A shell that starts this server in the background (osascript's
+        # "do shell script" when elevating) can leave SIGTERM ignored or
+        # blocked, so the printed kill command wouldn't stop the server.
+        # A real handler plus an explicit unblock covers both.
+        def _on_term(_sig, _frame):
+            os._exit(0)
+
+        def _arm_term():
+            signal.signal(signal.SIGTERM, _on_term)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGTERM])
+
+        _arm_term()
     srv = Server(mode, args.port, exact_port=args.elevated)
+    install_close_handler(srv.stop_capture)
+    if not IS_WIN:
+        _arm_term()  # re-arm in case anything during setup changed it
     install_close_handler(srv.stop_capture)
     label = "simulated traffic" if mode == "demo" else "live capture of this machine's TCP and UDP traffic"
     print(f"OmniTOP: {label}\nServing {srv.url}  (Ctrl+C or close this window to stop)", flush=True)

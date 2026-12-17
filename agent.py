@@ -97,8 +97,10 @@ which addresses on which ports.
 """
 from __future__ import annotations
 
+import argparse
 import collections
 import ctypes
+import errno
 import json
 import os
 import re
@@ -115,6 +117,9 @@ import netwatch
 import perfmon
 import sysmon
 
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+
 PROTOCOL = 2
 DEFAULT_MS, MIN_MS, MAX_MS = 1000, 10, 10000
 MIN_MEM_MS, MAX_MEM_MS = 250, 60000
@@ -129,7 +134,9 @@ MIN_PORTS_MS, MAX_PORTS_MS = 100, 10000
 PORTS_IDLE = 10.0            # seconds the capture goes on after the last viewer stops wanting it
 PORTS_SESSION = "omniTop agent"                       # the ETW session: not the app's, so both can run
 PORTS_GUID = "A4855AF1-2863-4519-A126-2E4FFC65316D"
-CAN = "feed,counters,diskperf,drives,echo,sites,procio"   # what feeds can hold, latency, and processes' disk I/O
+# What feeds can hold: counters are Windows performance counters, echo/sites
+# are latency probes, procio is processes' disk I/O (Windows only here).
+CAN = "feed,diskperf,drives" if IS_MAC else "feed,counters,diskperf,drives,echo,sites,procio"
 PROCIO_SESSION = ("omniTop agent disks", "6D2A9F41-3C7E-4B58-9E10-A4F2C8B5D193")   # not the app's, so both can run
 LOOK_EVERY = 1.5             # seconds between looks at which adapters there are
 DRIVES_EVERY = 3.0           # and drives
@@ -138,6 +145,14 @@ LOG_LIMIT = 256 * 1024
 
 NAME = "omniTop agent"       # the scheduled task and firewall rule
 LOCAL_SERVICE = "S-1-5-19"   # the account the installed agent runs as: few rights, no password
+
+MAC_LABEL = "com.omnitop.agent"                       # the launchd job
+MAC_DIR = "/Library/Application Support/OmniTOP agent"
+MAC_PLIST = f"/Library/LaunchDaemons/{MAC_LABEL}.plist"
+MAC_LOG = "/Library/Logs/omnitop-agent.log"
+MAC_FILES = ("agent.py", "desktop.py", "server.py", "settings.py", "sysmon.py",
+             "perfmon.py", "gpumon.py", "netwatch.py", "pcapcap.py", "latency.py", "discover.py",
+             "pushinstall.py")
 
 _WORD = re.compile(r"[A-Za-z0-9_.@!+-]{1,64}")
 _SITE = re.compile(r"[a-z0-9_-]{1,16}=(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
@@ -189,7 +204,7 @@ class Net:
 
 class Disk:
     def __init__(self, letter: str) -> None:
-        self.word, self.drive = letter, letter + ":"
+        self.word, self.drive = letter, letter + ("" if IS_MAC else ":")
         self.reader, self.about, self.retry = None, "", 0.0
         self.usage = (0, 0)
         self.value = (0.0, 0.0, 0.0)
@@ -217,8 +232,9 @@ class Sampler:
         self.disks = []
 
     def have_lines(self) -> str:
+        disks = perfmon.fixed_drives(26)
         return f"have net {' '.join(self.found)}".rstrip() + "\n" + \
-               f"have disk {' '.join(d[0] for d in perfmon.fixed_drives(26))}".rstrip() + "\n"
+               f"have disk {' '.join(disks if IS_MAC else (d[0] for d in disks))}".rstrip() + "\n"
 
     def select_nets(self, names: list[str] | str | None) -> None:
         self.found = adapter_words(perfmon.adapters())
@@ -295,9 +311,9 @@ class Sampler:
         if auto:
             names = perfmon.fixed_drives()
         for name in names:
-            m = re.fullmatch(r"([A-Za-z]):?\\?", name)
-            if m and len(self.disks) < MAX_SELECTED and all(m[1].upper() != d.word for d in self.disks):
-                self.disks.append(Disk(m[1].upper()))
+            m = re.fullmatch(r"(disk\d+|[A-Za-z]):?\\?", name)
+            if m and len(self.disks) < MAX_SELECTED and all(m[1].lower() != d.word.lower() for d in self.disks):
+                self.disks.append(Disk(m[1] if m[1].startswith("disk") else m[1].upper()))
         for d in self.disks:
             self._open_disk(d)
         if auto:                              # leave out drives without counters, such as cloud storage
@@ -313,7 +329,8 @@ class Sampler:
                 if kind == perfmon.NETWORK:
                     silent.append(f"{letter} network drive")
                     continue
-                d = have.pop(letter[0], None) or Disk(letter[0])
+                word = letter if IS_MAC else letter[0]   # macOS: the disk's name is the word
+                d = have.pop(word, None) or Disk(word)
                 if d.reader is None and mono >= d.retry:
                     self._open_disk(d)
                 if d.reader is not None and len(disks) < MAX_ALL:
@@ -341,10 +358,13 @@ class Sampler:
         except OSError:
             d.reader, d.retry = None, time.monotonic() + perfmon.RETRY_SECONDS
             return
-        try:
-            size = shutil.disk_usage(d.drive + "\\").total
-        except OSError:
-            size = 0
+        if IS_MAC:
+            size = perfmon.disk_usage(d.drive)[1]    # the disk's biggest mounted volume
+        else:
+            try:
+                size = shutil.disk_usage(d.drive + "\\").total
+            except OSError:
+                size = 0
         d.about = f"{size} {printable(d.reader.detail)}".rstrip()
         self.changed = True
 
@@ -632,7 +652,7 @@ class Viewer:
             while not self.server.stopping.is_set():
                 try:
                     data = self.sock.recv(4096)
-                except TimeoutError:
+                except socket.timeout:
                     continue                      # quiet, not gone
                 if not data:
                     break
@@ -743,8 +763,16 @@ class Viewer:
                 due = time.perf_counter() + step
 
 
-_tick = ctypes.WinDLL("kernel32").GetTickCount64
-_tick.restype = ctypes.c_uint64
+if IS_WIN:
+    _tick = ctypes.WinDLL("kernel32").GetTickCount64
+    _tick.restype = ctypes.c_uint64
+else:
+    def _boot_time() -> int:
+        """When this Mac started, as a Unix time (kern.boottime's seconds)."""
+        raw = netwatch.sysctl_raw("kern.boottime")
+        if len(raw) >= 8:
+            return int.from_bytes(raw[:8], "little", signed=True)
+        return int(time.time())
 
 
 class AgentServer:
@@ -772,7 +800,8 @@ class AgentServer:
     def _open(family: int, address: tuple, dual: bool) -> socket.socket:
         s = socket.socket(family, socket.SOCK_STREAM)
         try:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)   # no other program can share the port
+            if IS_WIN:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)   # no other program can share the port
             if family == socket.AF_INET6:
                 s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0 if dual else 1)
             s.bind(address)
@@ -784,14 +813,23 @@ class AgentServer:
 
     def hello(self, cpus: int) -> str:
         host = word(socket.gethostname()) or "unknown"
+        if IS_MAC:
+            kernel, os_name = os.uname().release, "macos"
+        else:
+            kernel, os_name = perfmon.windows_version(), "windows"
         return (f"cpugraph-agent {PROTOCOL} host={host} cpus={cpus} "
-                f"kernel={perfmon.windows_version()} version={self.version} os=windows omni=2 "
-                f"can={CAN}{',ports,portsnet' if self.ports.available() else ''}\n")
+                f"kernel={kernel} version={self.version} os={os_name} omni=2 "
+                f"can={CAN}{(',ports' if IS_MAC else ',ports,portsnet') if self.ports.available() else ''}\n")
 
     def system_line(self) -> str:
-        boot = int(time.time() - _tick() / 1000)
-        return "sys " + json.dumps({"os": "windows", "system": perfmon.windows_name(), "boot": boot,
-                                    "machine": os.environ.get("PROCESSOR_ARCHITECTURE", "")}) + "\n"
+        if IS_MAC:
+            boot = _boot_time()
+            d = {"os": "macos", "system": perfmon.macos_name(), "boot": boot, "machine": os.uname().machine}
+        else:
+            d = {"os": "windows", "system": perfmon.windows_name(),
+                 "boot": int(time.time() - _tick() / 1000),
+                 "machine": os.environ.get("PROCESSOR_ARCHITECTURE", "")}
+        return "sys " + json.dumps(d) + "\n"
 
     def serve(self) -> None:
         """Until stop()."""
@@ -799,7 +837,7 @@ class AgentServer:
         while not self.stopping.is_set():
             try:
                 conn, addr = self.sock.accept()
-            except TimeoutError:
+            except socket.timeout:                # 3.9: not the built-in TimeoutError yet
                 continue
             except OSError as exc:
                 if self.stopping.is_set():
@@ -995,6 +1033,8 @@ class PortWatch:
     @staticmethod
     def leftover() -> None:
         """Stop a session left by an agent that was ended from outside: it would go on costing time."""
+        if IS_MAC:
+            return                      # the capture ends with the process: nothing is left behind
         import server
         try:
             server.EtwCapture(server.Accumulator(), session=(PORTS_SESSION, server.GUID.parse(PORTS_GUID)))._stop_session()
@@ -1004,9 +1044,15 @@ class PortWatch:
     def _start(self, full: bool):
         import server                             # the app's own capture
         acc, filt = server.Accumulator(), netwatch.ProbeFilter()
-        c = server.EtwCapture(acc, own_port=self.own_port, scans=filt,
-                              session=(PORTS_SESSION, server.GUID.parse(PORTS_GUID)),
-                              events=None if full else server.EtwCapture.PROBES_ONLY)
+        if IS_MAC:
+            import pcapcap
+            # Everything is captured even for probes only: BPF has no cheaper mode,
+            # and the ports are only sent to viewers that asked for them.
+            c = pcapcap.PcapCapture(acc, own_port=self.own_port, owner_pid=os.getpid(), scans=filt)
+        else:
+            c = server.EtwCapture(acc, own_port=self.own_port, scans=filt,
+                                  session=(PORTS_SESSION, server.GUID.parse(PORTS_GUID)),
+                                  events=None if full else server.EtwCapture.PROBES_ONLY)
         c.start()
         return c, acc, filt
 
@@ -1195,6 +1241,8 @@ class Log:
 
 def in_services_session() -> bool:
     """Whether this runs where Windows runs services, with no one there to see a message."""
+    if not IS_WIN:
+        return False
     session = wintypes.DWORD()
     ctypes.WinDLL("kernel32").ProcessIdToSessionId(os.getpid(), ctypes.byref(session))
     return session.value == 0
@@ -1281,19 +1329,25 @@ def run(listen: str, port: int, version: str, log_path: str, echo=None) -> int:
     try:
         srv = AgentServer(listen, port, version, log)
     except OSError as exc:
-        why = "another program is using it" if exc.errno == 10048 else (exc.strerror or str(exc))
+        why = "another program is using it" if exc.errno == errno.EADDRINUSE else (exc.strerror or str(exc))
         log(f"can't listen on port {port}: {why}")
         raise SystemExit(f"The agent can't listen on TCP port {port}: {why}.") from None
     log(f"omniTop agent {version} listening on {listen or 'all addresses'}, TCP port {srv.port}")
-    PortWatch.leftover()
-    try:
-        _k32 = ctypes.WinDLL("kernel32")
-        _k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-        _k32.GetCurrentProcess.restype = wintypes.HANDLE
-        _k32.SetPriorityClass(_k32.GetCurrentProcess(), 0x00008000)   # above normal: samples on time
-        srv.serve()
-    except KeyboardInterrupt:
-        srv.stop()
+    if IS_WIN:
+        PortWatch.leftover()
+        try:
+            _k32 = ctypes.WinDLL("kernel32")
+            _k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            _k32.GetCurrentProcess.restype = wintypes.HANDLE
+            _k32.SetPriorityClass(_k32.GetCurrentProcess(), 0x00008000)   # above normal: samples on time
+            srv.serve()
+        except KeyboardInterrupt:
+            srv.stop()
+    else:
+        try:
+            srv.serve()
+        except KeyboardInterrupt:
+            srv.stop()
     return 0
 
 
@@ -1443,6 +1497,12 @@ def wait_for(test, seconds: float) -> bool:
 
 def stop_installed() -> None:
     """End the installed agent: its task, then any process of its still running."""
+    if IS_MAC:
+        launchctl("bootout", f"system/{MAC_LABEL}")   # also unloads the older way
+        launchctl("remove", MAC_LABEL)
+        subprocess.run(["/usr/bin/pkill", "-f", os.path.join(MAC_DIR, "agent.py")],
+                       capture_output=True, timeout=30)
+        return
     tool("schtasks.exe", "/End", "/TN", NAME)
     installed_processes(end=True)
 
@@ -1500,6 +1560,8 @@ def install(source: str, port: int, version: str) -> str:
 
     An upgrade is all or nothing: if the new version doesn't answer, the one that was there runs again.
     """
+    if IS_MAC:
+        return install_mac(port, version)
     folder, exe = install_dir(), installed_exe()
     new, old = exe + ".new", exe + ".old"
     upgrade = os.path.exists(exe)
@@ -1555,6 +1617,8 @@ def install(source: str, port: int, version: str) -> str:
 
 
 def uninstall() -> str:
+    if IS_MAC:
+        return uninstall_mac()
     if os.path.normcase(sys.executable) == os.path.normcase(installed_exe()):
         raise OSError("The installed agent can't remove itself. Run this with your own copy of omniTop.exe.")
     folder, exe = install_dir(), installed_exe()
@@ -1587,3 +1651,198 @@ def uninstall() -> str:
     if left:
         raise OSError(f"Couldn't remove {' and '.join(left)}.")
     return "The agent is removed: other PCs can't watch this one any more, and its port is closed."
+
+
+# ---------------------------------------------------------------------------
+# Starting at boot on macOS: a LaunchDaemon (administrators)
+# ---------------------------------------------------------------------------
+
+def launchctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["/bin/launchctl", *args], capture_output=True, text=True,
+                          errors="replace", timeout=60)
+
+
+def plist_xml(port: int) -> str:
+    """The LaunchDaemon: started at boot, kept running, as root."""
+    exe = os.path.join(MAC_DIR, "agent.py")
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>{MAC_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{sys.executable}</string>
+        <string>{xml_text(exe)}</string>
+        <string>--listen</string><string></string>
+        <string>--port</string><string>{port}</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>StandardOutPath</key><string>{MAC_LOG}</string>
+    <key>StandardErrorPath</key><string>{MAC_LOG}</string>
+</dict>
+</plist>
+"""
+
+
+def _start_daemon() -> None:
+    started = launchctl("bootstrap", "system", MAC_PLIST)
+    if started.returncode:                    # older macOS, or the job is known to launchd already
+        started = launchctl("load", "-w", MAC_PLIST)
+    check(started, "Couldn't start the agent")
+
+
+def install_mac(port: int, version: str) -> str:
+    """Copy the agent to /Library, and start it now and at every boot with launchd.
+
+    Like on Windows, an upgrade is all or nothing: if the new version doesn't
+    answer, the one that was there runs again.
+    """
+    port = port or perfmon.AGENT_PORT
+    new, old = MAC_DIR + ".new", MAC_DIR + ".old"
+    shutil.rmtree(new, ignore_errors=True)
+    shutil.rmtree(old, ignore_errors=True)
+    os.makedirs(new)
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in MAC_FILES:
+        shutil.copyfile(os.path.join(here, name), os.path.join(new, name))
+    plist_old = MAC_PLIST + ".old"
+    stop_installed()
+    try:
+        if os.path.exists(MAC_PLIST):
+            os.replace(MAC_PLIST, plist_old)
+        if os.path.exists(MAC_DIR):
+            os.rename(MAC_DIR, old)
+        os.rename(new, MAC_DIR)
+        with open(MAC_PLIST, "w", encoding="utf-8") as f:
+            f.write(plist_xml(port))
+        _start_daemon()
+        if not answers(port, 40, version):
+            raise OSError(f"The agent was installed, but it isn't answering on TCP port {port}.")
+    except (OSError, subprocess.SubprocessError) as exc:
+        stop_installed()
+        shutil.rmtree(MAC_DIR, ignore_errors=True)
+        if os.path.exists(old):
+            os.rename(old, MAC_DIR)
+        if os.path.exists(plist_old):
+            os.replace(plist_old, MAC_PLIST)
+            if os.path.exists(MAC_DIR):
+                try:
+                    _start_daemon()
+                except OSError:
+                    pass                  # what's left is the version that was there, stopped
+        if os.path.exists(old):
+            raise OSError(f"{exc}\n\nThe version that was there runs again.") from None
+        raise
+    finally:
+        for leftover in (old, new, plist_old):
+            if os.path.isdir(leftover):
+                shutil.rmtree(leftover, ignore_errors=True)
+            elif os.path.exists(leftover):
+                try:
+                    os.remove(leftover)
+                except OSError:
+                    pass
+    firewall_mac()
+    where = " or ".join([socket.gethostname()] + local_addresses()[:3])
+    if port != perfmon.AGENT_PORT:
+        where += f", with port {port}"
+    return (f"OmniTOP on other devices can now watch this Mac. The agent starts at boot and needs no one signed in.\n\n"
+            f"On the other device, open OmniTOP's Remote tab, choose Add machine, and enter\n{where}\n\n"
+            f"To remove the agent, run\nsudo python3 \"{os.path.join(MAC_DIR, 'desktop.py')}\" --uninstall-agent")
+
+
+def firewall_mac() -> None:
+    """Ask the application firewall to let the agent's python listen. Best effort."""
+    sfw = "/usr/libexec/ApplicationFirewall/socketfilterfw"
+    if os.path.exists(sfw):
+        for args in (("--add", sys.executable), ("--unblockapp", sys.executable)):
+            subprocess.run([sfw, *args], capture_output=True, timeout=30)
+
+
+def uninstall_mac() -> str:
+    if os.path.abspath(__file__) == os.path.join(MAC_DIR, "agent.py"):
+        raise OSError("The installed agent can't remove itself. Run this with your own copy of the app.")
+    stop_installed()
+    for path in (MAC_PLIST, MAC_LOG):
+        for _ in range(20):
+            try:
+                if os.path.exists(path):
+                    os.remove(path)
+                break
+            except PermissionError:
+                time.sleep(0.25)
+    shutil.rmtree(MAC_DIR, ignore_errors=True)
+    left = [what for what, there in (("its program", os.path.exists(MAC_DIR)),
+                                     ("its launchd job", os.path.exists(MAC_PLIST))) if there]
+    if left:
+        raise OSError(f"Couldn't remove {' and '.join(left)}.")
+    return "The agent is removed: other devices can't watch this Mac any more, and it no longer starts at boot."
+
+
+# ---------------------------------------------------------------------------
+# Checking what this agent can do here
+# ---------------------------------------------------------------------------
+
+def check_report(port: int) -> str:
+    """What the agent can do on this machine, for `python3 agent.py --check`."""
+    out = [f"python {sys.version.split()[0]} at {sys.executable}",
+           f"running as {'root' if hasattr(os, 'geteuid') and not os.geteuid() else 'a normal user'}"]
+    try:
+        cpu = perfmon.CpuTimes()
+        cpu.read()
+        out.append(f"cpu: {cpu.n} threads, sampling OK" if getattr(cpu, "n", 0) else "cpu: sampling OK")
+    except OSError as exc:
+        out.append(f"cpu: {exc}")
+    try:
+        ram = sysmon.LiveSystem(lambda pid: "", address_map=False).sample()["ram"]
+        out.append(f"memory: OK ({', '.join(sorted(ram))[:100]})")
+    except (OSError, KeyError) as exc:
+        out.append(f"memory: {exc}")
+    try:
+        out.append("disks: " + (", ".join(perfmon.fixed_drives()) or "none found"))
+    except OSError as exc:
+        out.append(f"disks: {exc}")
+    try:
+        found = list(adapter_words(perfmon.adapters()))
+        out.append(f"adapters: {', '.join(found) if found else 'none found'}")
+    except OSError as exc:
+        out.append(f"adapters: {exc}")
+    if IS_MAC and hasattr(os, "geteuid") and os.geteuid():
+        out.append("ports: needs root to capture packets (the app asks, or sudo)")
+    else:
+        try:
+            watch = PortWatch(0, lambda text: None)
+            watch._start(False)[0].stop()
+            out.append("ports: capture OK")
+        except OSError as exc:
+            out.append(f"ports: {exc}")
+    try:
+        test = socket.socket(socket.AF_INET6)
+        test.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        test.bind(("", port))
+        test.close()
+        out.append(f"listen: TCP port {port} is free")
+    except OSError as exc:
+        out.append(f"listen: TCP port {port}: {exc.strerror or exc}")
+    out.append("installed: " + ("yes, " + MAC_PLIST if os.path.exists(MAC_PLIST) else "no"))
+    return "\n".join(out)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Let OmniTOP on other devices watch this machine.")
+    ap.add_argument("--listen", default="", help="address to listen on (all of them by default)")
+    ap.add_argument("--port", type=int, default=perfmon.AGENT_PORT, help="TCP port to listen on")
+    ap.add_argument("--check", action="store_true", help="say what the agent can do here, then exit")
+    args = ap.parse_args()
+    if args.check:
+        print(check_report(args.port))
+        raise SystemExit(0)
+    try:
+        import server
+        version = server.VERSION
+    except Exception:  # noqa: BLE001 - the agent runs without the app's files too
+        version = "?"
+    import settings
+    raise SystemExit(run(args.listen, args.port, version, os.path.join(settings.APP_DIR, "agent.log"), print))

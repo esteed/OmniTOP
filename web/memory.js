@@ -186,7 +186,9 @@ function gpuParts(g) {
     out.push({ key: 'g:other', name: 'Not owned by one app', bytes: g.unowned, tone: 'gpuOther', hatch: true });
   }
   const taken = msum(out.map(s => s.bytes));
-  out.push({ key: 'g:free', name: 'Free', bytes: Math.max(0, g.vram - taken), tone: 'free' });
+  if (g.vram > 0) {   // unified memory (Apple silicon) has no dedicated VRAM to split
+    out.push({ key: 'g:free', name: 'Free', bytes: Math.max(0, g.vram - taken), tone: 'free' });
+  }
   return out;
 }
 
@@ -1267,7 +1269,7 @@ function psegTip(key) {
     return html + tipDesc("Memory in use that no one program owns: memory programs share, tmpfs, and the kernel's own.");
   }
   if (key === 'r:shared') {
-    return html + tipDesc("Memory in use that no one program owns: files mapped into memory, memory programs share, and Windows' own memory (pools, page tables, drivers).");
+    return html + tipDesc(`Memory in use that no one program owns: files mapped into memory, memory programs share, and ${osName()}'s own memory (pools, page tables, drivers).`);
   }
   if (key === 'r:idle') return html + tipDesc('Cached and free memory: see the bar at the top.');
   if (key === 'r:hw') return html + tipDesc(kindOf('hw').tip);
@@ -1451,11 +1453,16 @@ function readMemColors() {
 // max() top of the scale, ticks() gridline values, axis(v) and fmt(v) labels,
 // and optionally ref() -> { value, label } for a dashed reference line.
 class LineChart {
+  // cfg: series, max, ticks, axis, fmt, and optionally ref, hist (samples,
+  // default the Memory page's), colors (default UC) and fresh (seconds within
+  // which a hovered sample counts as now) — so other pages can reuse the
+  // machinery with their own history.
   constructor(canvasId, tipId, cfg) {
     this.cv = $(canvasId);
     this.g = this.cv.getContext('2d');
     this.tip = $(tipId);
     this.cfg = cfg;
+    this.hist = cfg.hist || (() => mem.hist);
     this.hover = null;
     this.cv.addEventListener('mousemove', ev => this.onMove(ev));
     this.cv.addEventListener('mouseleave', () => { this.hover = null; this.tip.hidden = true; this.draw(); });
@@ -1466,13 +1473,13 @@ class LineChart {
   geom() {
     const r = this.cv.getBoundingClientRect(), max = this.cfg.max() || 1;
     const pw = r.width - CH.l - CH.r, ph = r.height - CH.t - CH.b;
-    const h = mem.hist, now = h.length ? h[h.length - 1].t : 0;
+    const h = this.hist(), now = h.length ? h[h.length - 1].t : 0;
     return { r, pw, now, X: t => CH.l + pw * (1 - (now - t) / HISTORY_S), Y: v => CH.t + ph * (1 - Math.min(v, max) / max) };
   }
 
   // The sample nearest a time, or -1.
   nearest(t) {
-    const h = mem.hist;
+    const h = this.hist();
     let lo = 0, hi = h.length - 1;
     if (hi < 0) return -1;
     while (lo < hi) {
@@ -1522,11 +1529,11 @@ class LineChart {
       g.setLineDash([]);
     }
 
-    const n = mem.hist.length;
+    const hist = this.hist(), n = hist.length;
     for (const s of cfg.series) {
       g.beginPath();
       let pen = false, prevT = -Infinity;
-      mem.hist.forEach(h => {
+      hist.forEach(h => {
         if (h[s.key] == null || h.t - prevT > 5) pen = false;   // gaps stay gaps
         prevT = h.t;
         if (h[s.key] == null) return;
@@ -1534,14 +1541,14 @@ class LineChart {
         if (pen) g.lineTo(x, y); else g.moveTo(x, y);
         pen = true;
       });
-      g.strokeStyle = UC[s.key];
+      g.strokeStyle = (cfg.colors || UC)[s.key];
       g.lineWidth = 2;
       g.lineJoin = 'round';
       g.stroke();
     }
     const i = this.hover == null ? -1 : this.nearest(this.hover);
     if (i >= 0 && i < n) {   // crosshair and markers at the hovered sample
-      const x = X(mem.hist[i].t);
+      const x = X(hist[i].t);
       g.beginPath();
       g.moveTo(x, CH.t);
       g.lineTo(x, Y(0));
@@ -1549,11 +1556,11 @@ class LineChart {
       g.lineWidth = 1;
       g.stroke();
       for (const s of cfg.series) {
-        const v = mem.hist[i][s.key];
+        const v = hist[i][s.key];
         if (v == null) continue;
         g.beginPath();
         g.arc(x, Y(v), 4, 0, Math.PI * 2);
-        g.fillStyle = UC[s.key];
+        g.fillStyle = (cfg.colors || UC)[s.key];
         g.fill();
         g.strokeStyle = T.bg;
         g.lineWidth = 2;
@@ -1563,18 +1570,18 @@ class LineChart {
   }
 
   onMove(ev) {
-    const n = mem.hist.length;
+    const n = this.hist().length;
     if (!n) return;
     const { r, pw, now } = this.geom(), cfg = this.cfg;
     const frac = Math.max(0, Math.min(1, (ev.clientX - r.left - CH.l) / pw));
     const i = this.nearest(now - (1 - frac) * HISTORY_S);
-    const h = mem.hist[i], ago = now - h.t;
+    const h = this.hist()[i], ago = now - h.t;
     this.hover = h.t;   // a time, so the marker stays on its sample as new ones arrive
     this.draw();
     const rows = [...cfg.series].filter(s => !s.hide || !s.hide()).reverse().map(s =>
       `<div><i class="ln ${s.cls}"></i> ${s.label} ${h[s.key] == null ? '–' : cfg.fmt(h[s.key])}</div>`);
     const ref = cfg.ref && cfg.ref();
-    const when = ago < mem.interval / 2000 ? 'Now' : ago < 10 ? `${ago.toFixed(1)} s ago` : `${Math.round(ago)} s ago`;
+    const when = ago < (cfg.fresh ? cfg.fresh() : mem.interval / 2000) ? 'Now' : ago < 10 ? `${ago.toFixed(1)} s ago` : `${Math.round(ago)} s ago`;
     this.tip.innerHTML = `<div class="head">${when}</div>${rows.join('')}` +
       (ref ? `<div class="faint">${ref.label}</div>` : '');
     this.tip.hidden = false;

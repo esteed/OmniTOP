@@ -173,6 +173,8 @@ function onPerfMeta(meta) {
   }
   $('pctl-rate').value = String(meta.interval);
   for (const b of $('pctl-source').querySelectorAll('button')) b.classList.toggle('on', b.dataset.v === meta.source);
+  const localM = meta.machines.find(m => m.id === 'local');
+  $('pctl-source').hidden = !!localM && localM.os !== 'windows';   // Processor utility is a Windows counter
   fillSpans();
   if (first && !pp.restored) {   // put back the rate and measure chosen last time
     pp.restored = true;
@@ -732,7 +734,7 @@ document.addEventListener('keydown', ev => {
     ArrowUp: activeTab !== 'remotes' && (() => setInterval_(stepOf(P_INTERVALS, pInterval(), -1))),
     ArrowDown: activeTab !== 'remotes' && (() => setInterval_(stepOf(P_INTERVALS, pInterval(), +1))),
     c: onCpu && (() => setFlag('threads', !pp.threads)),
-    m: onCpu && viewMachine() === 'local' && (() => setSource(pp.meta && pp.meta.source === 'utility' ? 'cputime' : 'utility')),
+    m: onCpu && viewMachine() === 'local' && !$('pctl-source').hidden && (() => setSource(pp.meta && pp.meta.source === 'utility' ? 'cputime' : 'utility')),
   }[k];
   if (!handled) return;
   ev.preventDefault();
