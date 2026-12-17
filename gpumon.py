@@ -15,6 +15,11 @@ This PC (Windows), all without administrator rights:
   load, encoder and decoder load, encoder sessions and frame rate, fan speed, PCIe
   traffic and link, performance state, why clocks are held back, temperature limits.
 
+This PC (a Mac, Apple silicon), also without administrator rights: sysmon's IOReport
+readings — the share of time the GPU spends busy, under its engines' names (3D, tiler,
+renderer), and its power draw — and the IOGPU driver's own statistics: the memory
+wired for the GPU and the pool allocated to it.
+
 Remote machines send raw figures that are read here: a Windows agent's performance
 counters (its "counters" feed), a Linux agent's nvidia-smi columns, and AMD's and
 Intel's files under /sys (its "nvidia" and "files" feeds).
@@ -31,6 +36,7 @@ import math
 import os
 import random
 import re
+import sys
 import threading
 import time
 from ctypes import wintypes
@@ -514,6 +520,41 @@ class LocalGpus:
 
 
 # ---------------------------------------------------------------------------
+# This Mac
+# ---------------------------------------------------------------------------
+class MacGpus:
+    """This Mac's GPU, sampled when asked. sample() -> [adapter reading]."""
+
+    def __init__(self, names) -> None:
+        import sysmon                                      # mac only, as this is
+        self.mon = sysmon.GpuMonitor(names)
+
+    def sample(self) -> list[dict]:
+        d = self.mon.sample()
+        m: dict = {}
+        if d.get("power") is not None:
+            m["powerW"] = d["power"]
+        for k in ("wired", "alloc"):
+            if d.get(k) is not None:
+                m[k] = d[k]
+        engines = d.get("engines") or []
+        return [{"key": "mac0", "name": d.get("name") or "GPU", "vendor": "Apple",
+                 "vram": None, "sharedMax": None, "used": None, "shared": None, "committed": None,
+                 "engines": engines, "nodes": [[label, util, None] for label, util in engines],
+                 "procs": [], "m": m}]
+
+    def close(self) -> None:
+        self.mon.close()
+
+
+def local_gpus(names):
+    """This PC's GPUs: a Mac's through sysmon, or Windows' adapters."""
+    if sys.platform == "darwin":
+        return MacGpus(names)
+    return LocalGpus(names)
+
+
+# ---------------------------------------------------------------------------
 # Remote agents' raw figures
 # ---------------------------------------------------------------------------
 # What to ask a Windows agent for: the same counters, by their paths
@@ -542,7 +583,7 @@ NVIDIA_FIELDS = ["index", "name", "pci.bus_id", "driver_version", "pstate", "pci
                  "utilization.gpu", "utilization.memory", "utilization.encoder", "utilization.decoder",
                  "encoder.stats.sessionCount", "encoder.stats.averageFps", "temperature.gpu", "power.draw", "power.limit",
                  "clocks.gr", "clocks.sm", "clocks.mem", "clocks.video", "clocks.max.gr", "clocks.max.sm", "clocks.max.mem",
-                 "clocks.max.video", "clocks_throttle_reasons.active"]
+                 "clocks_throttle_reasons.active"]   # no clocks.max.video: GB10 (DGX Spark's) driver rejects it, and one unknown field makes nvidia-smi answer nothing
 NVIDIA_APPS = ["gpu_bus_id", "pid", "process_name", "used_memory"]
 DRM = "/sys/class/drm/card*/device/"
 SYSFS_FILES = [DRM + f for f in ("vendor", "device", "product_name", "gpu_busy_percent", "mem_busy_percent",
@@ -573,7 +614,12 @@ def from_linux_feed(d: dict) -> list[dict]:
                  int((_num(r[3]) or 0) * 1048576), 0, ""])
     for r in nv.get("gpu") or []:
         if len(r) != len(NVIDIA_FIELDS):
-            continue
+            if len(r) != len(NVIDIA_FIELDS) - 2:
+                continue
+            # GB10 (DGX Spark's GPU) sometimes leaves the two encoder.stats columns out of its
+            # answer entirely, most often while it's busy encoding: put unknowns in their place.
+            at = NVIDIA_FIELDS.index("encoder.stats.sessionCount")
+            r = r[:at] + ["", ""] + r[at:]
         f = dict(zip(NVIDIA_FIELDS, (x.strip() for x in r)))
         n = {k: _num(v) for k, v in f.items()}
         m = {"temp": n["temperature.gpu"], "powerW": n["power.draw"], "powerLimitW": n["power.limit"],
@@ -582,7 +628,7 @@ def from_linux_feed(d: dict) -> list[dict]:
              "encSessions": n["encoder.stats.sessionCount"], "encFps": n["encoder.stats.averageFps"],
              "clockGr": n["clocks.gr"], "clockSm": n["clocks.sm"], "clockMem": n["clocks.mem"], "clockVideo": n["clocks.video"],
              "clockGrMax": n["clocks.max.gr"], "clockSmMax": n["clocks.max.sm"], "clockMemMax": n["clocks.max.mem"],
-             "clockVideoMax": n["clocks.max.video"], "pcieGen": n["pcie.link.gen.current"], "pcieGenMax": n["pcie.link.gen.max"],
+             "pcieGen": n["pcie.link.gen.current"], "pcieGenMax": n["pcie.link.gen.max"],
              "pcieWidth": n["pcie.link.width.current"], "pcieWidthMax": n["pcie.link.width.max"],
              "pstate": f["pstate"] if re.match(r"P\d+\Z", f["pstate"]) else None}
         reasons = f["clocks_throttle_reasons.active"]

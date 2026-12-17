@@ -16,6 +16,12 @@ It started as a port of CPU Graph 2.0 (github.com/esteed/CpuGraph):
   (agent.py on Windows, omnitop-agent.py on Linux), or CPU Graph's cpugraph-agent,
   which sends no memory.
 
+On macOS the same shapes come from the mach per-core tick counters (CPU), the
+route sysctl NET_RT_IFLIST2 (adapters, with u64 byte counters and the live
+link speed) and the IOKit registry (disks: whole-disk IOMedia through its
+IOBlockStorageDriver, which reports bytes and busy time).
+||||||| /tmp/base-perfmon.py
+
 Samples go out as "perf" server-sent events, one per tick; "perfmeta" events
 describe the machines and their adapters and disks; "rmem" events carry the
 remote machines' memory; "lat" events the latency and jitter of a machine's adapters,
@@ -26,14 +32,16 @@ from __future__ import annotations
 import ctypes
 import json
 import math
+import os
 import random
+import re
 import shutil
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
-import winreg
 from ctypes import wintypes
 
 import gpumon
@@ -44,6 +52,11 @@ from sysmon import PDH_FMT_COUNTERVALUE
 
 INTERVALS = (50, 100, 250, 500, 1000)    # ms between samples: 20, 10, 4, 2, 1 a second
 RETRY_SECONDS = 5
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+if IS_WIN:
+    import winreg
+
 ECHO_MS = latency.SITE_MS     # between round trips to each site, while a Network page shows
 ECHO_IDLE = 5.0               # seconds the timing goes on after the page closes: a quick look back costs nothing
 ECHO_SINCE = "2.3"            # the version whose agents time Google, Microsoft and AT&T
@@ -66,18 +79,19 @@ def now() -> float:
 # Readers for this PC
 # ---------------------------------------------------------------------------
 
-_nt = ctypes.WinDLL("ntdll")
-_nt.NtQuerySystemInformation.argtypes = [wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)]
-_nt.NtQuerySystemInformation.restype = ctypes.c_long
-_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-_k32.GetSystemTimes.argtypes = [ctypes.POINTER(wintypes.FILETIME)] * 3
-_k32.GetLogicalDrives.restype = wintypes.DWORD
-_k32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
-_k32.GetVolumeInformationW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD, ctypes.c_void_p,
-                                       ctypes.c_void_p, ctypes.c_void_p, wintypes.LPWSTR, wintypes.DWORD]
-_k32.SetErrorMode.argtypes = [wintypes.UINT]
-_k32.GetCurrentThread.restype = wintypes.HANDLE
-_k32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+if IS_WIN:
+    _nt = ctypes.WinDLL("ntdll")
+    _nt.NtQuerySystemInformation.argtypes = [wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)]
+    _nt.NtQuerySystemInformation.restype = ctypes.c_long
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.GetSystemTimes.argtypes = [ctypes.POINTER(wintypes.FILETIME)] * 3
+    _k32.GetLogicalDrives.restype = wintypes.DWORD
+    _k32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+    _k32.GetVolumeInformationW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD, ctypes.c_void_p,
+                                           ctypes.c_void_p, ctypes.c_void_p, wintypes.LPWSTR, wintypes.DWORD]
+    _k32.SetErrorMode.argtypes = [wintypes.UINT]
+    _k32.GetCurrentThread.restype = wintypes.HANDLE
+    _k32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
 
 
 class CpuTimes:
@@ -196,12 +210,13 @@ class Pdh:
 ROW = 1352
 OFF_ALIAS, OFF_DESC, OFF_TYPE, OFF_FLAGS, OFF_OPER = 28, 542, 1128, 1152, 1156
 OFF_TXLINK, OFF_RXLINK, OFF_IN, OFF_OUT = 1192, 1200, 1208, 1280
-_ip = ctypes.WinDLL("iphlpapi")
-_ip.GetIfEntry2.argtypes = [ctypes.c_void_p]
-_ip.GetIfEntry2.restype = wintypes.ULONG
-_ip.GetIfTable2.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-_ip.GetIfTable2.restype = wintypes.ULONG
-_ip.FreeMibTable.argtypes = [ctypes.c_void_p]
+if IS_WIN:
+    _ip = ctypes.WinDLL("iphlpapi")
+    _ip.GetIfEntry2.argtypes = [ctypes.c_void_p]
+    _ip.GetIfEntry2.restype = wintypes.ULONG
+    _ip.GetIfTable2.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    _ip.GetIfTable2.restype = wintypes.ULONG
+    _ip.FreeMibTable.argtypes = [ctypes.c_void_p]
 
 
 def _wstr(row: bytes, off: int) -> str:
@@ -367,38 +382,37 @@ def volume_label(drive: str) -> str | None:
     return buf.value if ok else None
 
 
-class DISK_PERFORMANCE(ctypes.Structure):
-    _fields_ = [("BytesRead", ctypes.c_int64), ("BytesWritten", ctypes.c_int64), ("ReadTime", ctypes.c_int64),
-                ("WriteTime", ctypes.c_int64), ("IdleTime", ctypes.c_int64), ("ReadCount", wintypes.DWORD),
-                ("WriteCount", wintypes.DWORD), ("QueueDepth", wintypes.DWORD), ("SplitCount", wintypes.DWORD),
-                ("QueryTime", ctypes.c_int64), ("StorageDeviceNumber", wintypes.DWORD),
-                ("StorageManagerName", wintypes.WCHAR * 8)]
+if IS_WIN:
+    class DISK_PERFORMANCE(ctypes.Structure):
+        _fields_ = [("BytesRead", ctypes.c_int64), ("BytesWritten", ctypes.c_int64), ("ReadTime", ctypes.c_int64),
+                    ("WriteTime", ctypes.c_int64), ("IdleTime", ctypes.c_int64), ("ReadCount", wintypes.DWORD),
+                    ("WriteCount", wintypes.DWORD), ("QueueDepth", wintypes.DWORD), ("SplitCount", wintypes.DWORD),
+                    ("QueryTime", ctypes.c_int64), ("StorageDeviceNumber", wintypes.DWORD),
+                    ("StorageManagerName", wintypes.WCHAR * 8)]
 
+    _k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                 wintypes.DWORD, wintypes.HANDLE]
+    _k32.CreateFileW.restype = wintypes.HANDLE
+    _k32.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p,
+                                     wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    IOCTL_DISK_PERFORMANCE = 0x70020
+    INVALID_HANDLE = wintypes.HANDLE(-1).value
 
-_k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
-                             wintypes.DWORD, wintypes.HANDLE]
-_k32.CreateFileW.restype = wintypes.HANDLE
-_k32.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p,
-                                 wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
-_k32.CloseHandle.argtypes = [wintypes.HANDLE]
-IOCTL_DISK_PERFORMANCE = 0x70020
-INVALID_HANDLE = wintypes.HANDLE(-1).value
-
-
-def disk_performance(drive: str) -> list[int]:
-    """A drive letter's running totals, as Windows keeps them: [bytes read, bytes written, time reading, time
-    writing, idle time, reads, writes, queue depth now, time of these figures], times in 100 ns. No rights are
-    needed. The volume is opened each time, so that it isn't held: it can be taken out."""
-    h = _k32.CreateFileW(f"\\\\.\\{drive}", 0, 3, None, 3, 0, None)
-    if h is None or h == INVALID_HANDLE:
-        raise OSError(f"Drive {drive} not available")
-    try:
-        p, n = DISK_PERFORMANCE(), wintypes.DWORD()
-        if not _k32.DeviceIoControl(h, IOCTL_DISK_PERFORMANCE, None, 0, ctypes.byref(p), ctypes.sizeof(p), ctypes.byref(n), None):
-            raise OSError(f"Windows keeps no activity figures for {drive}")
-    finally:
-        _k32.CloseHandle(h)
-    return [p.BytesRead, p.BytesWritten, p.ReadTime, p.WriteTime, p.IdleTime, p.ReadCount, p.WriteCount, p.QueueDepth, p.QueryTime]
+    def disk_performance(drive: str) -> list[int]:
+        """A drive letter's running totals, as Windows keeps them: [bytes read, bytes written, time reading, time
+        writing, idle time, reads, writes, queue depth now, time of these figures], times in 100 ns. No rights are
+        needed. The volume is opened each time, so that it isn't held: it can be taken out."""
+        h = _k32.CreateFileW(f"\\\\.\\{drive}", 0, 3, None, 3, 0, None)
+        if h is None or h == INVALID_HANDLE:
+            raise OSError(f"Drive {drive} not available")
+        try:
+            p, n = DISK_PERFORMANCE(), wintypes.DWORD()
+            if not _k32.DeviceIoControl(h, IOCTL_DISK_PERFORMANCE, None, 0, ctypes.byref(p), ctypes.sizeof(p), ctypes.byref(n), None):
+                raise OSError(f"Windows keeps no activity figures for {drive}")
+        finally:
+            _k32.CloseHandle(h)
+        return [p.BytesRead, p.BytesWritten, p.ReadTime, p.WriteTime, p.IdleTime, p.ReadCount, p.WriteCount, p.QueueDepth, p.QueryTime]
 
 
 class DiskRates:
@@ -482,6 +496,595 @@ class DiskReader:
 
 
 # ---------------------------------------------------------------------------
+# macOS: the mach and IOKit equivalents. CPU per-core tick counters, network
+# adapters from the route sysctl (NET_RT_IFLIST2: one call returns every
+# interface's name, flags, type, link speed and u64 byte counters), and disks
+# from the IOKit registry (each whole-disk IOMedia's IOBlockStorageDriver
+# reports bytes and busy time). Settings and the agent protocol are unchanged.
+# ---------------------------------------------------------------------------
+
+if IS_MAC:
+    _libc = ctypes.CDLL(None, use_errno=True)
+    _libc.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                             ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+    _libc.sysctl.restype = ctypes.c_int
+    _libc.getfsstat.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    _libc.getfsstat.restype = ctypes.c_int
+
+    _mach = ctypes.CDLL(None)
+    _mach.mach_host_self.restype = ctypes.c_uint32
+    _mach.host_processor_info.argtypes = [ctypes.c_uint32, ctypes.c_int,
+                                          ctypes.POINTER(ctypes.c_uint32),
+                                          ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32)),
+                                          ctypes.POINTER(ctypes.c_uint32)]
+    _mach.host_processor_info.restype = ctypes.c_int
+    _mach.host_statistics.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.POINTER(ctypes.c_uint32),
+                                      ctypes.POINTER(ctypes.c_uint32)]
+    _mach.host_statistics.restype = ctypes.c_int
+    _mach.vm_deallocate.argtypes = [ctypes.c_uint32, ctypes.c_uint64, ctypes.c_uint64]
+    _mach.vm_deallocate.restype = ctypes.c_int
+    _mach.mach_task_self_ = ctypes.c_uint32.in_dll(_mach, "mach_task_self_")
+
+    PROCESSOR_CPU_LOAD_INFO = 2   # per-core tick counters: user, system, idle, nice
+    HOST_CPU_LOAD_INFO = 3        # host_statistics flavor: the same ticks, totalled
+
+    # --- network: NET_RT_IFLIST2 -------------------------------------------
+    # Each RTM_IFINFO2 message (type 0x12) is an if_msghdr2: header, then
+    # if_data64 (ifi_type@32, ifi_baudrate@48, ifi_ibytes@96, ifi_obytes@104),
+    # then the address list, whose RTA_IFP sockaddr_dl carries the name.
+    _RTM_IFINFO2 = 0x12
+
+    def _iflist2() -> dict[str, tuple]:
+        """{name: (index, flags, type, link b/s, rx bytes, tx bytes)} for every interface."""
+        mib = (ctypes.c_int * 6)(4, 17, 0, 0, 6, 0)   # CTL_NET, PF_ROUTE, 0, AF_UNSPEC, NET_RT_IFLIST2, 0
+        size = ctypes.c_size_t(0)
+        if _libc.sysctl(mib, 6, None, ctypes.byref(size), None, 0) or not size.value:
+            return {}
+        buf = ctypes.create_string_buffer(size.value)
+        if _libc.sysctl(mib, 6, buf, ctypes.byref(size), None, 0):
+            return {}
+        raw = buf.raw
+        out = {}
+        off = 0
+        while off + 32 <= len(raw):
+            msglen = struct.unpack_from("<H", raw, off)[0]
+            if msglen < 32 or off + msglen > len(raw):
+                break
+            if raw[off + 3] == _RTM_IFINFO2:
+                addrs = struct.unpack_from("<i", raw, off + 4)[0]
+                flags = struct.unpack_from("<i", raw, off + 8)[0]
+                index = struct.unpack_from("<H", raw, off + 12)[0]
+                d = off + 32
+                typ = raw[d]
+                baud, _ipk, _ierr, _opk, _oerr, _coll, ib, ob = struct.unpack_from("<8Q", raw, d + 16)
+                name = ""
+                sa = off + 160                  # the RTA_IFP sockaddr_dl, if present
+                if addrs & 0x10 and sa < len(raw) and raw[sa] and raw[sa + 5]:
+                    name = raw[sa + 8:sa + 8 + raw[sa + 5]].decode("utf-8", "replace")
+                if name:
+                    out[name] = (index, flags, typ, baud, ib, ob)
+            off += msglen
+        return out
+
+    def _hardware_ports() -> dict[str, str]:
+        """{device: port name} from networksetup: en0 -> "Wi-Fi" and so on."""
+        try:
+            out = subprocess.run(["/usr/sbin/networksetup", "-listallhardwareports"],
+                                 capture_output=True, timeout=10)
+            text = out.stdout.decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001 - no port names, the adapters just say their device name
+            return {}
+        ports, port, dev = {}, "", ""
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("Hardware Port:"):
+                port = line[14:].strip()
+            elif line.startswith("Device:"):
+                dev = line[8:].strip()
+                if port and dev:
+                    ports[dev] = port
+                port = dev = ""
+        return ports
+
+    def adapters() -> list[dict]:
+        """Network adapters except loopback and tunnels, by connection name."""
+        ports = _hardware_ports()
+        out = []
+        for name, (index, flags, typ, _baud, _ib, _ob) in _iflist2().items():
+            if typ in (24, 55, 57) or name.startswith("utun"):   # loopback, gif/stf, tunnels
+                continue
+            port = ports.get(name, "")
+            wifi = "wi-fi" in port.lower() or "airport" in port.lower()
+            out.append({"luid": index, "alias": name, "desc": port or name,
+                        "type": 71 if wifi else typ, "baud": _baud,
+                        "card": name.startswith("en"),          # hardware NICs with a connector
+                        "up": (flags & 0x41) == 0x41,           # IFF_UP | IFF_RUNNING
+                        "filter": False, "hidden": False})      # macOS has no filter drivers to hide
+        out.sort(key=lambda a: a["alias"].lower())
+        return out
+
+    def auto_adapters(found: list[dict], limit: int = 6) -> list[str]:
+        """The connected network cards: up with a live link speed (on macOS a
+        Thunderbolt port stays up/running with no cable, but its baud is 0)."""
+        pick = [a["alias"] for a in found if a["up"] and a["card"] and a["baud"]][:limit]
+        return pick or [a["alias"] for a in found if a["up"] and a["card"]][:limit]
+
+    class NetReader:
+        """Received and sent bits/s and the link speed of one adapter."""
+
+        def __init__(self, name: str, found: list[dict]) -> None:
+            match = next((a for a in found if a["alias"].lower() == name.lower()), None)
+            if match is None:
+                words = name.lower().split()
+                for a in found:
+                    if words and all(w in a["desc"].lower() for w in words) and (match is None or a["up"]):
+                        match = a
+            if match is None:
+                raise OSError(f'Network adapter "{name}" not found')
+            self._open(match)
+
+        @classmethod
+        def of(cls, adapter: dict) -> "NetReader":
+            """The reader of one of adapters()."""
+            r = cls.__new__(cls)
+            r._open(adapter)
+            return r
+
+        def _open(self, adapter: dict) -> None:
+            self.name = adapter["alias"]
+            self.last = None
+            self.link = -1.0                        # bits/s, 0 unknown, -1 no link: as last read
+            self._refresh()                         # raises OSError if the adapter is gone
+
+        def _refresh(self) -> float:
+            """The link speed in bits/s, 0 if connected without a speed, -1 if down."""
+            mib = _iflist2().get(self.name)
+            if mib is None:
+                raise OSError("adapter removed")
+            _index, flags, _typ, baud, _ib, _ob = mib
+            if (flags & 0x41) == 0x41:
+                self.link = float(baud) if baud > 0 else 0.0
+            else:
+                self.link = -1.0 if not flags & 1 else 0.0   # down: the view shows "disconnected"
+            return self.link
+
+        def read(self, t: float) -> list[float] | None:
+            link = self._refresh()
+            mib = _iflist2().get(self.name)
+            if mib is None:
+                raise OSError("adapter removed")
+            rx, tx = mib[4], mib[5]
+            last, self.last = self.last, (t, rx, tx)
+            if not last or t <= last[0] or rx < last[1] or tx < last[2]:   # counters reset: start again
+                return None
+            dt = t - last[0]
+            return [(rx - last[1]) * 8 / dt, (tx - last[2]) * 8 / dt, link]
+
+    # --- disks: IOKit registry ---------------------------------------------
+    _cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    _iok = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+
+    def _decl(lib, name: str, args, res):
+        fn = getattr(lib, name)
+        fn.argtypes, fn.restype = args, res
+        return fn
+
+    _iok_match = _decl(_iok, "IOServiceMatching", [ctypes.c_char_p], ctypes.c_void_p)
+    _iok_services = _decl(_iok, "IOServiceGetMatchingServices",
+                          [ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)], ctypes.c_int)
+    _iok_next = _decl(_iok, "IOIteratorNext", [ctypes.c_uint32], ctypes.c_uint32)
+    _iok_release = _decl(_iok, "IOObjectRelease", [ctypes.c_uint32], ctypes.c_int)
+    _iok_property = _decl(_iok, "IORegistryEntryCreateCFProperty",
+                          [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32], ctypes.c_void_p)
+    _iok_parent = _decl(_iok, "IORegistryEntryGetParentEntry",
+                        [ctypes.c_uint32, ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint32)], ctypes.c_int)
+    _iok_children = _decl(_iok, "IORegistryEntryGetChildIterator",
+                          [ctypes.c_uint32, ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint32)], ctypes.c_int)
+    _iok_class = _decl(_iok, "IOObjectGetClass", [ctypes.c_uint32, ctypes.c_char_p, ctypes.c_long], ctypes.c_int)
+    _cf_str = _decl(_cf, "CFStringCreateWithCString", [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32], ctypes.c_void_p)
+    _cf_text = _decl(_cf, "CFStringGetCString", [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32], ctypes.c_bool)
+    _cf_number = _decl(_cf, "CFNumberGetValue", [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p], ctypes.c_bool)
+    _cf_bool = _decl(_cf, "CFBooleanGetValue", [ctypes.c_void_p], ctypes.c_bool)
+    _cf_dict_get = _decl(_cf, "CFDictionaryGetValue", [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_void_p)
+    _cf_release = _decl(_cf, "CFRelease", [ctypes.c_void_p], None)
+    _UTF8 = 0x08000100
+
+    def _cfstring(ref) -> str:
+        buf = ctypes.create_string_buffer(256)
+        return buf.value.decode("utf-8", "replace") if (ref and _cf_text(ref, buf, 256, _UTF8)) else ""
+
+    def _cfnum(ref) -> int | None:
+        v = ctypes.c_uint64()
+        return v.value if ref and _cf_number(ref, 4, ctypes.byref(v)) else None
+
+    def _key(text: str):
+        return _cf_str(None, text.encode(), _UTF8)
+
+    def _prop(entry: int, name: str):
+        k = _key(name)
+        ref = _iok_property(entry, k, None, 0)
+        _cf_release(k)
+        return ref
+
+    def _entry_class(entry: int) -> str:
+        buf = ctypes.create_string_buffer(128)
+        return buf.value.decode("utf-8", "replace") if not _iok_class(entry, buf, 128) else ""
+
+    class _Media:
+        """One IOMedia registry entry: its BSD name, size and whole flag.
+
+        The entry is kept referenced for the life of the _Media; the CF
+        property objects are read and released here.
+        """
+
+        def __init__(self, entry: int) -> None:
+            self.entry = entry
+            bsd = _prop(entry, "BSD Name")
+            self.bsd = _cfstring(bsd)
+            if bsd:
+                _cf_release(bsd)
+            size = _prop(entry, "Size")
+            self.size = _cfnum(size) or 0
+            if size:
+                _cf_release(size)
+            whole = _prop(entry, "Whole")
+            self.whole = bool(whole) and _cf_bool(whole)
+            if whole:
+                _cf_release(whole)
+
+        def valid(self) -> bool:
+            return bool(self.bsd) and _entry_class(self.entry) == "IOMedia"
+
+    def _whole_disks() -> list[_Media]:
+        """Every whole-disk IOMedia (diskN, as opposed to its slices).
+
+        The caller owns the returned entries: DiskReader keeps the one it
+        reads every tick, everything else is released again.
+        """
+        it = ctypes.c_uint32()
+        if _iok_services(0, _iok_match(b"IOMedia"), ctypes.byref(it)):
+            return []
+        out = []
+        while True:
+            e = _iok_next(it)
+            if not e:
+                break
+            m = _Media(e)
+            if m.whole and m.bsd:
+                out.append(m)
+            else:
+                _iok_release(e)
+        _iok_release(it)
+        return out
+
+    class StatFs(ctypes.Structure):
+        """struct statfs64 as getfsstat fills it (checked against the buffer)."""
+
+        _fields_ = [("bsize", ctypes.c_uint32), ("iosize", ctypes.c_uint32),
+                    ("blocks", ctypes.c_uint64), ("bfree", ctypes.c_uint64), ("bavail", ctypes.c_uint64),
+                    ("files", ctypes.c_uint64), ("ffree", ctypes.c_uint64),
+                    ("fsid", ctypes.c_int * 2), ("owner", ctypes.c_uint32),
+                    ("type", ctypes.c_uint32), ("flags", ctypes.c_uint32), ("fssubtype", ctypes.c_uint32),
+                    ("fstypename", ctypes.c_char * 16),
+                    ("mntonname", ctypes.c_char * 1024),
+                    ("mntfromname", ctypes.c_char * 1024),
+                    ("flags_ext", ctypes.c_uint32), ("reserved", ctypes.c_uint32 * 7)]
+
+    def _mounted_disks() -> set[str]:
+        """The physical whole disks with a mounted volume.
+
+        Each mount's block device (/dev/disk3s1s1 for the root volume, say)
+        belongs to a whole-disk media; the physical disk sits above it in the
+        registry (synthesized APFS container disks in between), below its
+        IOBlockStorageDriver. Walk up from each mounted slice to that one.
+        """
+        n = _libc.getfsstat(None, 0, 1)          # MNT_WAIT
+        slices = set()
+        if n > 0:
+            buf = (StatFs * n)()
+            if _libc.getfsstat(buf, ctypes.sizeof(StatFs) * n, 1) == n:
+                for st in buf:
+                    frm = st.mntfromname.decode("utf-8", "replace")
+                    m = re.match(r"/dev/disk(\d+)", frm)
+                    if m:
+                        slices.add(f"disk{m.group(1)}")
+        disks = set()
+        by_name = {m.bsd: m for m in _whole_disks()}
+        for name in sorted(slices):
+            m = by_name.get(name)
+            if m is None:
+                continue
+            # Up the registry to the driver that owns the physical disk,
+            # through anything in between (an APFS container scheme sits
+            # between a synthesized whole disk and the physical media).
+            # Parent references are held for the whole walk — some entries
+            # (the APFS container scheme) are transient and die when the
+            # reference is dropped — and released at the end.
+            cur, top, hops = m.entry, m.bsd, []
+            for _ in range(8):
+                parent = ctypes.c_uint32()
+                if _iok_parent(cur, b"IOService", ctypes.byref(parent)) or not parent.value:
+                    break
+                p = parent.value
+                hops.append(p)
+                cls = _entry_class(p)
+                if cls == "IOBlockStorageDriver":
+                    if top:
+                        disks.add(top)
+                    break
+                if cls == "IOMedia":
+                    above = _Media(p)
+                    if above.whole and above.bsd:
+                        top = above.bsd
+                cur = p
+            for p in hops:
+                _iok_release(p)
+        for m in by_name.values():
+            _iok_release(m.entry)
+        return disks
+
+    def fixed_drives(limit: int = 6) -> list[str]:
+        """The whole disks that have a mounted volume, e.g. ["disk0", "disk10"]."""
+        natural = lambda n: (int(re.sub(r"\D", "", n) or 0), n)  # noqa: E731  disk2 before disk10
+        return sorted(_mounted_disks(), key=natural)[:limit]
+
+    def _bsd_name(entry: int) -> str:
+        bsd = _prop(entry, "BSD Name")
+        name = _cfstring(bsd)
+        if bsd:
+            _cf_release(bsd)
+        return name
+
+    def _volume_owners() -> dict[str, str]:
+        """{a device's BSD name: the whole disk it lives on}: a disk's slices
+        directly, and the whole disks APFS synthesizes out of a container's
+        volumes through it — the mounted ones the mount table names."""
+        out: dict[str, str] = {}
+
+        def walk(entry: int, whole: str, depth: int) -> None:
+            if depth > 9:
+                return
+            name = _bsd_name(entry)
+            if name:
+                out.setdefault(name, whole)
+            it = ctypes.c_uint32()
+            if _iok_children(entry, b"IOService", ctypes.byref(it)) == 0:
+                while True:
+                    kid = _iok_next(it)
+                    if not kid:
+                        break
+                    walk(kid, whole, depth + 1)
+                    _iok_release(kid)
+                _iok_release(it)
+
+        for m in _whole_disks():
+            if _entry_class(m.entry) == "AppleAPFSMedia":
+                _iok_release(m.entry)         # synthesized: its volumes map through the real disk below
+                continue
+            parent = ctypes.c_uint32()
+            top, extra = m.entry, None
+            if not _iok_parent(m.entry, b"IOService", ctypes.byref(parent)) and parent.value:
+                top, extra = parent.value, parent.value
+            walk(top, m.bsd, 0)
+            if extra:
+                _iok_release(extra)
+            _iok_release(m.entry)
+        return out
+
+    def _owner_of(dev: str, owners: dict[str, str]) -> str:
+        return owners.get(dev.removeprefix("/dev/"), _disk_of(dev))
+
+    def _mounts() -> list[tuple[str, str, int, int]]:
+        """[(device, mount point, bytes used, bytes in all)] of every mounted volume."""
+        n = _libc.getfsstat(None, 0, 1)          # MNT_WAIT
+        out = []
+        if n > 0:
+            buf = (StatFs * n)()
+            if _libc.getfsstat(buf, ctypes.sizeof(StatFs) * n, 1) == n:
+                for st in buf:
+                    dev = st.mntfromname.decode("utf-8", "replace")
+                    on = st.mntonname.decode("utf-8", "replace")
+                    bsize = st.bsize or 512
+                    out.append((dev, on, (st.blocks - st.bfree) * bsize, st.blocks * bsize))
+        return out
+
+    def _disk_of(dev: str) -> str:
+        """The whole disk a mounted volume's device belongs to, as fixed_drives names it."""
+        m = re.match(r"/dev/disk(\d+)", dev)
+        return f"disk{m.group(1)}" if m else ""
+
+    def drive_letters() -> list[tuple[str, int]]:
+        """The whole disks that have a mounted volume, with their type (the Windows shape)."""
+        return [(d, FIXED) for d in fixed_drives(26)]
+
+    def disk_usage(drive: str) -> tuple[int, int]:
+        """Bytes used and in all, of the disk's biggest mounted volume, or (0, 0)."""
+        owners = _volume_owners()
+        best = (0, 0)
+        for dev, _on, used, total in _mounts():
+            if _owner_of(dev, owners) == drive and total > best[1]:
+                best = (used, total)
+        return best
+
+    def volume_label(drive: str) -> str | None:
+        """The name of the disk's biggest mounted volume, or None if it has none mounted."""
+        owners = _volume_owners()
+        best, size = "", 0
+        for dev, on, _used, total in _mounts():
+            if _owner_of(dev, owners) == drive and total >= size:
+                size = total
+                best = "Macintosh HD" if on == "/" else os.path.basename(on.rstrip("/")) or on
+        return best or None
+
+    def macos_version() -> str:
+        """The macOS version, as the system says it ("27.0" or so)."""
+        try:
+            import plistlib
+            with open("/System/Library/CoreServices/SystemVersion.plist", "rb") as f:
+                return str(plistlib.load(f).get("ProductVersion", "")).strip()
+        except (OSError, ValueError):
+            return ""
+
+    def macos_name() -> str:
+        """macOS 27.0, for example."""
+        return f"macOS {macos_version()}".strip()
+
+    class DiskReader:
+        """Busy %, read and write bytes/s of one whole disk, from its
+        IOBlockStorageDriver: the driver counts bytes and, as Total Time, how
+        long it spent servicing reads and writes (nanoseconds) — the busy
+        fraction of the sample. Volume granularity doesn't exist: an APFS
+        container's volumes all go through the one physical disk, so this is
+        the physical disk, like Task Manager's PhysicalDisk view."""
+
+        def __init__(self, disk: str) -> None:
+            self.disk = disk
+            self._media = self._find(disk)
+            if self._media is None:
+                raise OSError(f"Disk {disk} not available")
+            parent = ctypes.c_uint32()
+            if _iok_parent(self._media.entry, b"IOService", ctypes.byref(parent)) or not parent.value \
+                    or _entry_class(parent.value) != "IOBlockStorageDriver":
+                if parent.value:
+                    _iok_release(parent.value)
+                raise OSError(f"Disk {disk} has no block storage driver")
+            self._driver = parent.value
+            self._keys = {("r", "bytes"): _key("Bytes (Read)"), ("r", "time"): _key("Total Time (Read)"),
+                          ("w", "bytes"): _key("Bytes (Write)"), ("w", "time"): _key("Total Time (Write)"),
+                          ("r", "ops"): _key("Operations (Read)"), ("w", "ops"): _key("Operations (Write)")}
+            self.detail = size_text(self._media.size)
+            self.rates = DiskRates()
+            self.failures = 0
+
+        @staticmethod
+        def _find(disk: str) -> "_Media | None":
+            medias = _whole_disks()
+            match = next((m for m in medias if m.bsd == disk), None)
+            for m in medias:
+                if m is not match:
+                    _iok_release(m.entry)
+            return match
+
+        def _stats(self) -> tuple[int, int, int, int, int, int]:
+            ref = _prop(self._driver, "Statistics")
+            if not ref:
+                raise OSError("no data from the disk counters")
+            got = {}
+            for (side, what), key in self._keys.items():
+                got[side, what] = _cfnum(_cf_dict_get(ref, key))
+            _cf_release(ref)
+            if any(got[k] is None for k in (("r", "bytes"), ("r", "time"), ("w", "bytes"), ("w", "time"))):
+                raise OSError("no data from the disk counters")
+            # The operation counts exist on every driver this was tried on, but
+            # are not needed for the busy time: zeros stand in if they're missing.
+            return (got["r", "bytes"], got["r", "time"], got["w", "bytes"], got["w", "time"],
+                    got["r", "ops"] or 0, got["w", "ops"] or 0)
+
+        def read(self, t: float) -> list[float] | None:
+            if not self._media.valid() or _entry_class(self._driver) != "IOBlockStorageDriver":
+                raise OSError("disk removed")
+            rb, rt, wb, wt, ro, wo = self._stats()
+            # (time, bytes read, bytes written, reads, writes, seconds reading, seconds
+            # writing, seconds busy, queued) — the driver's busy time is its read and
+            # write service time together.
+            return self.rates.update((t, rb, wb, ro, wo, rt / 1e9, wt / 1e9, (rt + wt) / 1e9, 0))
+
+    class CpuTimes:
+        """Busy % for all CPUs and each logical processor (host_processor_info)."""
+
+        def __init__(self) -> None:
+            self.last: list[tuple[int, int]] | None = None
+            ticks = self._ticks()
+            if ticks is None:
+                raise OSError("per-processor times unavailable")
+            self.n = len(ticks)
+
+        def _ticks(self) -> list[tuple[int, int]] | None:
+            n = ctypes.c_uint32()
+            info = ctypes.POINTER(ctypes.c_uint32)()
+            cnt = ctypes.c_uint32()
+            if _mach.host_processor_info(_mach.mach_host_self(), PROCESSOR_CPU_LOAD_INFO,
+                                         ctypes.byref(n), ctypes.byref(info), ctypes.byref(cnt)) or not info:
+                return None
+            ticks = ctypes.cast(info, ctypes.POINTER(ctypes.c_uint32 * (cnt.value or 1))).contents
+            out = []
+            for c in range(n.value):            # per core: user, system, idle, nice
+                user, system, idle_t, nice = ticks[c * 4:c * 4 + 4]
+                out.append((user + system + nice, user + system + idle_t + nice))
+            _mach.vm_deallocate(_mach.mach_task_self_.value,
+                                ctypes.cast(info, ctypes.c_void_p).value, cnt.value * 4)
+            return out
+
+        def read(self) -> list[float] | None:
+            cur = self._ticks()
+            if cur is None:
+                return None
+            if self.n and len(cur) != self.n:   # cores came or went: start the deltas over
+                self.last = None
+                self.n = len(cur)
+            last, self.last = self.last, cur
+            if last is None:
+                return None
+            out, sb, st = [0.0], 0, 0
+            for (b, t), (lb, lt) in zip(cur, last):
+                dt = t - lt
+                db = max(0, min(dt, b - lb))
+                if dt <= 0:
+                    db = dt = 0
+                out.append(100.0 * db / dt if dt else 0.0)
+                sb, st = sb + db, st + dt
+            if st <= 0:
+                return None
+            out[0] = 100.0 * sb / st
+            return out
+
+    class SystemTimes:
+        """All CPUs only, if per-processor times aren't available."""
+
+        n = 0
+
+        def __init__(self) -> None:
+            self.last = None
+
+        def read(self) -> list[float] | None:
+            buf = (ctypes.c_uint32 * 4)()      # host_cpu_load_info: user, system, idle, nice
+            count = ctypes.c_uint32(4)
+            if _mach.host_statistics(_mach.mach_host_self(), HOST_CPU_LOAD_INFO,
+                                     buf, ctypes.byref(count)):
+                return None
+            user, system, idle, _nice = buf
+            cur, last = (user + system + _nice, user + system + idle + _nice), self.last
+            self.last = cur
+            if last is None:
+                return None
+            dt = cur[1] - last[1]
+            db = max(0, min(dt, cur[0] - last[0]))
+            return [100.0 * db / dt] if dt > 0 else None
+
+    _disk_readers: dict = {}
+
+    def disk_performance(disk: str) -> list[int]:
+        """A disk's running totals, as the Windows one returns them: [bytes read, bytes
+        written, time reading, time writing, idle time, reads, writes, queue depth, time
+        of these figures], times in 100 ns — feeds ask for these to turn into rates
+        elsewhere. Queue depth doesn't exist here; 0 stands in, and the idle time is
+        whatever makes the busy time the read and write service time together."""
+        r = _disk_readers.get(disk)
+        if r is None:
+            r = _disk_readers[disk] = DiskReader(disk)
+        try:
+            rb, rt, wb, wt, ro, wo = r._stats()
+        except OSError:
+            del _disk_readers[disk]
+            _iok_release(r._driver)
+            _iok_release(r._media.entry)
+            raise
+        at = int(time.time() * 1e7)                   # when these were read, in 100 ns
+        busy = (rt + wt) // 100
+        return [rb, wb, rt // 100, wt // 100, at - busy, ro, wo, 0, at]
+
+
+
 # Which network adapters to show
 # ---------------------------------------------------------------------------
 
@@ -1190,7 +1793,9 @@ class RemoteAgent:
         elif self.omni and version_at_least(m.version, (2, 1)):
             m.ports_note = ("This PC doesn't let the agent watch its network." if m.os == "windows" else
                             "The agent there can't see ports: that takes its omnitop-agent-ports service, "
-                            "which sudo python3 omnitop-agent.py --install sets up.")
+                            "which sudo python3 omnitop-agent.py --install sets up." if m.os == "linux" else
+                            "The agent there can't capture packets: it needs to run as root, "
+                            "which sudo python3 desktop.py --install-agent sets up.")
         else:
             m.ports_note = (f"Its agent ({m.version or 'an older one'}) doesn't send port traffic. "
                             "Install OmniTOP 2.1's agent there to see it.")
@@ -1466,6 +2071,8 @@ class LocalNets:
             if a:
                 i.name, i.virtual = a["alias"], not a["card"]
                 i.detail = a["desc"] if i.virtual else ""
+                if IS_MAC and not i.virtual and a["desc"] != a["alias"]:
+                    i.detail = a["desc"]       # the port's friendly name: Wi-Fi, Ethernet, ...
             i.lost = self.tracker.lost(key)
             m.nets.append(i)
         if [i.key for i in m.nets] != list(old):
@@ -1693,10 +2300,16 @@ class LocalPerf:
         m = mon.local
         m.threads = self.cpu.n
         m.detail = threads_text(self.cpu.n) if self.cpu.n else ""
-        m.os, m.system, m.kernel = "windows", windows_name(), windows_version()
-        m.memory = m.ports_nets = True
-        self.nets, self.disks, self.echo, self.procio = LocalNets(mon), LocalDisks(mon), LocalEcho(mon), LocalProcio(mon)
-        m.procio = True
+        if IS_MAC:
+            m.os, m.system, m.kernel = "macos", macos_name(), os.uname().release
+            m.memory = True
+            m.echo = False                             # the echo service behind latency is Windows-only
+            self.nets, self.disks = LocalNets(mon), LocalDisks(mon)
+        else:
+            m.os, m.system, m.kernel = "windows", windows_name(), windows_version()
+            m.memory = m.ports_nets = True
+            self.nets, self.disks, self.echo, self.procio = LocalNets(mon), LocalDisks(mon), LocalEcho(mon), LocalProcio(mon)
+            m.procio = True
         self.utility = None
         self.utility_failed = False
 
@@ -1705,8 +2318,9 @@ class LocalPerf:
         mono = time.monotonic()
         self.nets.look(mono)
         self.disks.look(mono)
-        self.echo.look(mono)
-        self.procio.look(mono)
+        if not IS_MAC:                     # the local mac machine doesn't time sites or sort processes' disk I/O
+            self.echo.look(mono)
+            self.procio.look(mono)
 
     def _total(self, values: list[float]) -> list[float]:
         mon = self.mon
@@ -1716,6 +2330,12 @@ class LocalPerf:
                 self.utility = None
             if mon.source_note:
                 mon.source_note = ""
+                mon.meta_changed()
+            return values
+        if IS_MAC:                                         # % Processor Utility is a Windows counter
+            if not self.utility_failed:
+                self.utility_failed = True
+                mon.source_note = "Processor utility is Windows-only – showing CPU time"
                 mon.meta_changed()
             return values
         if self.utility is None and not self.utility_failed:
@@ -1743,8 +2363,9 @@ class LocalPerf:
 # ---------------------------------------------------------------------------
 
 class GpuWatch:
-    """The GPU page's figures for this PC (gpumon.LocalGpus) or the demo's machines, at the graphs'
-    Samples rate while that page shows one of them. Remote machines' come from their agents' feeds instead."""
+    """The GPU page's figures for this PC (gpumon's local readers, on Windows or a Mac) or the demo's
+    machines, at the graphs' Samples rate while that page shows one of them. Remote machines' come
+    from their agents' feeds instead."""
 
     IDLE = 60.0                                           # seconds unwanted before this PC's counters are let go
 
@@ -1794,7 +2415,7 @@ class GpuWatch:
                 if self.local is None and began >= self.retry:
                     try:
                         import server                      # its process names, cached
-                        self.local, self.error = gpumon.LocalGpus(server.ProcessNames().get), ""
+                        self.local, self.error = gpumon.local_gpus(server.ProcessNames().get), ""
                     except (OSError, AttributeError, ImportError) as exc:
                         self.error, self.retry = str(exc) or "This PC's GPU figures can't be read.", began + 30
                 adapters = []
@@ -2004,16 +2625,18 @@ class PerfMonitor:
 
     # --- the loop ----------------------------------------------------------------
     def _run(self) -> None:
-        try:
-            _k32.SetThreadPriority(_k32.GetCurrentThread(), 1)   # above normal: steady timing
-        except OSError:
-            pass
+        if IS_WIN:
+            try:
+                _k32.SetThreadPriority(_k32.GetCurrentThread(), 1)   # above normal: steady timing
+            except OSError:
+                pass
         source = self._demo = DemoPerf(self) if self.mode == "demo" else None
         if source is None:
             source = LocalPerf(self)
         self.apply_settings()
         next_t = time.perf_counter()
         last_meta = 0.0
+        last_err = None
         while not self._stop.is_set():
             delay = next_t - time.perf_counter()
             if delay > 0:
@@ -2026,21 +2649,27 @@ class PerfMonitor:
             if not self.active():
                 continue
             mono = time.monotonic()
-            source.look()
-            t = now()
-            local = source.sample(t)
-            with self._lock:
-                pending, self._pending = self._pending, {}
-            # Before the samples it describes. With many machines something changes all the
-            # time, so it's held back a little: up to a second with a hundred of them.
-            hold = min(1.0, 0.01 * len(self.remotes))
-            if (self._meta_dirty and mono - last_meta >= hold) or mono - last_meta >= 2:
-                self._meta_dirty = False
-                last_meta = mono
-                self.hub.publish(json.dumps(self.meta(), separators=(",", ":")), "perfmeta")
-            machines = {"local": [self.local.version_no, [local] if local else []]}
-            machines.update(pending)
-            self.hub.publish(json.dumps({"t": round(t, 4), "m": machines}, separators=(",", ":")), "perf")
+            try:
+                source.look()
+                t = now()
+                local = source.sample(t)
+                with self._lock:
+                    pending, self._pending = self._pending, {}
+                # Before the samples it describes. With many machines something changes all the
+                # time, so it's held back a little: up to a second with a hundred of them.
+                hold = min(1.0, 0.01 * len(self.remotes))
+                if (self._meta_dirty and mono - last_meta >= hold) or mono - last_meta >= 2:
+                    self._meta_dirty = False
+                    last_meta = mono
+                    self.hub.publish(json.dumps(self.meta(), separators=(",", ":")), "perfmeta")
+                machines = {"local": [self.local.version_no, [local] if local else []]}
+                machines.update(pending)
+                self.hub.publish(json.dumps({"t": round(t, 4), "m": machines}, separators=(",", ":")), "perf")
+            except Exception as exc:                       # one bad tick must not kill the feed
+                msg = f"perf sampler: {type(exc).__name__}: {exc}"
+                if msg != last_err:
+                    last_err = msg
+                    print(f"{time.strftime('%H:%M:%S')}  {msg}", flush=True)
 
     def meta(self) -> dict:
         machines = [self.local] + [r.machine for r in self.remotes]

@@ -11,6 +11,12 @@ its own and quits when the window closes. If you start the app as
 administrator, capture runs in the window's own process instead.
 
 Run from source with:  python desktop.py [--demo]   (needs pywebview)
+
+On macOS the elevated helper starts through passwordless sudo once its rule
+is installed — the first launch still asks, via osascript's administrator
+prompt, but that prompt also installs the rule, so it appears once and not
+per launch. The helper runs from the app data folder (elevated processes
+can't always see the user's Documents folder).
 """
 from __future__ import annotations
 
@@ -23,6 +29,7 @@ if os.environ.get("OMNITOP_ASKPASS") == "1":   # ssh asking for a password, for 
 
 import argparse
 import ctypes
+import getpass
 import html
 import json
 import shutil
@@ -32,18 +39,31 @@ import threading
 import time
 import traceback
 import urllib.request
-import winreg
-from ctypes import wintypes
 
 import agent
 import server
 import settings
 
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+
+if IS_WIN:
+    import winreg
+    from ctypes import wintypes
+else:
+    import fcntl
+    import shlex
+
 TITLE = "OmniTOP"
 # The app was called omniTop and Port traffic before; their windows count as this app's too.
 TITLES = (TITLE, "omniTop", "Port traffic")
 FROZEN = getattr(sys, "frozen", False)
-APP_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "PortTrafficViz")
+if IS_WIN:
+    APP_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "PortTrafficViz")
+elif IS_MAC:
+    APP_DIR = os.path.expanduser("~/Library/Application Support/PortTrafficViz")
+else:
+    APP_DIR = os.path.join(os.path.expanduser("~/.local/share"), "PortTrafficViz")
 ERROR_FILE = os.path.join(APP_DIR, "capture-error.txt")
 THEME_FILE = os.path.join(APP_DIR, "theme.txt")     # auto, light or dark: the page's last pick, to open in it
 THEMES = ("auto", "light", "dark")
@@ -62,60 +82,70 @@ SWP_FRAMECHANGED = 0x0020
 SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE = 0x0002, 0x0001, 0x0004, 0x0010
 MB_ICONERROR, MB_ICONINFORMATION = 0x10, 0x40
 
-user32 = ctypes.WinDLL("user32", use_last_error=True)
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+if IS_WIN:
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 
 
-class SHELLEXECUTEINFOW(ctypes.Structure):
-    _fields_ = [("cbSize", wintypes.DWORD), ("fMask", wintypes.ULONG), ("hwnd", wintypes.HWND),
-                ("lpVerb", wintypes.LPCWSTR), ("lpFile", wintypes.LPCWSTR),
-                ("lpParameters", wintypes.LPCWSTR), ("lpDirectory", wintypes.LPCWSTR),
-                ("nShow", ctypes.c_int), ("hInstApp", wintypes.HINSTANCE),
-                ("lpIDList", ctypes.c_void_p), ("lpClass", wintypes.LPCWSTR),
-                ("hkeyClass", wintypes.HKEY), ("dwHotKey", wintypes.DWORD),
-                ("hIconOrMonitor", wintypes.HANDLE), ("hProcess", wintypes.HANDLE)]
+    class SHELLEXECUTEINFOW(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("fMask", wintypes.ULONG), ("hwnd", wintypes.HWND),
+                    ("lpVerb", wintypes.LPCWSTR), ("lpFile", wintypes.LPCWSTR),
+                    ("lpParameters", wintypes.LPCWSTR), ("lpDirectory", wintypes.LPCWSTR),
+                    ("nShow", ctypes.c_int), ("hInstApp", wintypes.HINSTANCE),
+                    ("lpIDList", ctypes.c_void_p), ("lpClass", wintypes.LPCWSTR),
+                    ("hkeyClass", wintypes.HKEY), ("dwHotKey", wintypes.DWORD),
+                    ("hIconOrMonitor", wintypes.HANDLE), ("hProcess", wintypes.HANDLE)]
 
 
-WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
-shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(SHELLEXECUTEINFOW)]
-shell32.ShellExecuteExW.restype = wintypes.BOOL
-kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-kernel32.OpenProcess.restype = wintypes.HANDLE
-kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-kernel32.WaitForSingleObject.restype = wintypes.DWORD
-kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
-kernel32.CreateMutexW.restype = wintypes.HANDLE
-user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
-user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-user32.IsWindowVisible.argtypes = [wintypes.HWND]
-user32.IsIconic.argtypes = [wintypes.HWND]
-user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
-                                ctypes.c_int, ctypes.c_int, wintypes.UINT]
-user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+    shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(SHELLEXECUTEINFOW)]
+    shell32.ShellExecuteExW.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
 
 # Talk to our own local server directly, never through a configured proxy.
 _local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 # ---------------------------------------------------------------------------
-# Windows helpers
+# Platform helpers
 # ---------------------------------------------------------------------------
 
 def system_dark() -> bool:
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
-            return winreg.QueryValueEx(k, "AppsUseLightTheme")[0] == 0
-    except OSError:
-        return False
+    if IS_WIN:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
+                return winreg.QueryValueEx(k, "AppsUseLightTheme")[0] == 0
+        except OSError:
+            return False
+    if IS_MAC:
+        try:
+            out = subprocess.run(["/usr/bin/defaults", "read", "-g", "AppleInterfaceStyle"],
+                                 capture_output=True, timeout=5)
+            return out.stdout.strip() == b"Dark"
+        except OSError:
+            return False
+    return False
 
 
 def saved_theme() -> str:
@@ -149,26 +179,57 @@ def app_windows(pid: int | None = None) -> list[int]:
     return found
 
 
-_mutex = None
+_lock_file = None
 
 
 def already_running() -> bool:
     """True if another window is open; that window is brought to the front."""
-    global _mutex
-    ctypes.set_last_error(0)
-    _mutex = kernel32.CreateMutexW(None, False, "Local\\PortTrafficViz.Window")
-    if ctypes.get_last_error() != ERROR_ALREADY_EXISTS:
-        return False
-    for hwnd in app_windows():
-        if user32.IsIconic(hwnd):
-            user32.ShowWindow(hwnd, SW_RESTORE)
-        user32.SetForegroundWindow(hwnd)
-        break
-    return True
+    global _lock_file
+    if IS_WIN:
+        global _mutex
+        ctypes.set_last_error(0)
+        _mutex = kernel32.CreateMutexW(None, False, "Local\\PortTrafficViz.Window")
+        if ctypes.get_last_error() != ERROR_ALREADY_EXISTS:
+            return False
+        for hwnd in app_windows():
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, SW_RESTORE)
+            user32.SetForegroundWindow(hwnd)
+            break
+        return True
+    # macOS and elsewhere: an exclusive lock file, best effort.
+    os.makedirs(APP_DIR, exist_ok=True)
+    _lock_file = open(os.path.join(APP_DIR, "window.lock"), "w")
+    try:
+        fcntl.flock(_lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        _lock_file.close()
+        _lock_file = None
+        _frontmost_running()
+        return True
+    _lock_file.write(str(os.getpid()))
+    _lock_file.flush()
+    return False
+
+
+def _frontmost_running() -> None:
+    """Bring the window of the already running copy forward (best effort)."""
+    try:
+        with open(os.path.join(APP_DIR, "window.lock"), encoding="utf-8") as f:
+            pid = int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return
+    if pid:
+        subprocess.run(["/usr/bin/osascript", "-e",
+                        f'tell application "System Events" to set frontmost of '
+                        f'(first process whose unix id is {pid}) to true'],
+                       capture_output=True, timeout=10)
 
 
 def dark_title_bar(dark: bool) -> None:
     """Match the title bar to the Windows theme (WinForms leaves it light)."""
+    if not IS_WIN:
+        return
     value = ctypes.c_int(1 if dark else 0)
     for hwnd in app_windows(os.getpid()):
         ctypes.windll.dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -196,7 +257,7 @@ def local_copy(src: str, dst: str) -> str:
 
 
 def helper_command(port: int) -> tuple[str, str]:
-    """Program and arguments for the elevated capture helper.
+    """Program and arguments for the elevated capture helper (Windows).
 
     It runs from %LOCALAPPDATA% because elevated processes can't always see
     drive letters mounted in the user's session (Google Drive, mapped drives).
@@ -206,7 +267,7 @@ def helper_command(port: int) -> tuple[str, str]:
     if FROZEN:
         return local_copy(sys.executable, os.path.join(APP_DIR, os.path.basename(sys.executable))), args
     here = os.path.dirname(os.path.abspath(__file__))
-    for name in ("desktop.py", "agent.py", "server.py", "settings.py", "sysmon.py", "perfmon.py", "netwatch.py"):
+    for name in ("desktop.py", "agent.py", "server.py", "settings.py", "sysmon.py", "perfmon.py", "gpumon.py", "netwatch.py"):
         local_copy(os.path.join(here, name), os.path.join(APP_DIR, name))
     for name in ("web", "linux"):
         shutil.copytree(os.path.join(here, name), os.path.join(APP_DIR, name), dirs_exist_ok=True)
@@ -215,8 +276,86 @@ def helper_command(port: int) -> tuple[str, str]:
     return exe, f'"{os.path.join(APP_DIR, "desktop.py")}" {args}'
 
 
+def helper_files() -> list[str]:
+    """The modules the capture helper needs next to itself."""
+    return ["desktop.py", "agent.py", "server.py", "settings.py", "sysmon.py", "perfmon.py", "gpumon.py",
+            "netwatch.py", "pcapcap.py", "latency.py", "discover.py", "pushinstall.py"]
+
+
+def _sudoers_rule() -> str:
+    """The always-allow rule: passwordless sudo for exactly this app's
+    interpreter running this app's helper in capture mode — nothing else."""
+    def esc(p: str) -> str:
+        return p.replace(" ", "\\ ")   # sudoers escapes spaces with backslashes
+    return (f"{getpass.getuser() or 'root'} ALL=(root) NOPASSWD: {esc(sys.executable)} "
+            f"{esc(os.path.join(APP_DIR, 'desktop.py'))} --capture --port * --parent *")
+
+
+def _start_sudo(port: int) -> subprocess.Popen | None:
+    """Start the helper via passwordless sudo. None means the always-allow
+    rule isn't installed and the administrator prompt should be tried; a
+    quick exit without the password complaint is a helper failure that the
+    caller reports like any other."""
+    cmd = [sys.executable, os.path.join(APP_DIR, "desktop.py"),
+           "--capture", "--port", str(port), "--parent", str(os.getpid())]
+    proc = subprocess.Popen(["/usr/bin/sudo", "-n", "--", *cmd],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    deadline = time.monotonic() + 0.75
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if proc.poll() is None:
+        return proc   # alive, and root: the helper itself, no prompt
+    err = ""
+    try:
+        err = (proc.stderr.read() or b"").decode("utf-8", "replace")
+    except OSError:
+        pass
+    return None if "password" in err.lower() else proc
+
+
+def _elevated_script(port: int) -> str:
+    """The root shell script the administrator prompt runs: install the
+    always-allow rule (validated with visudo before it takes effect, removed
+    again if the whole policy doesn't parse), then start the helper."""
+    inner = (f"{sys.executable} {shlex.quote(os.path.join(APP_DIR, 'desktop.py'))} "
+             f"--capture --port {port} --parent {os.getpid()}")
+    return ("mkdir -p /etc/sudoers.d && "
+            f"printf '%s\\n' '{_sudoers_rule()}' > /etc/sudoers.d/omnitop-capture.tmp && "
+            "/usr/sbin/visudo -cf /etc/sudoers.d/omnitop-capture.tmp >/dev/null && "
+            "chmod 0440 /etc/sudoers.d/omnitop-capture.tmp && "
+            "mv /etc/sudoers.d/omnitop-capture.tmp /etc/sudoers.d/omnitop-capture && "
+            "/usr/sbin/visudo -cf /etc/sudoers >/dev/null || "
+            "{ rm -f /etc/sudoers.d/omnitop-capture; exit 1; }\n"
+            f"exec {inner}")
+
+
+def launch_elevated_mac(port: int) -> subprocess.Popen:
+    """Start the capture helper as root: passwordless sudo when the
+    always-allow rule is installed, otherwise osascript's administrator
+    prompt — which also installs the rule, so the prompt appears once, not
+    per launch. The helper is copied to the app data folder first: elevated
+    processes can't always read the user's Documents folder. The returned
+    process lives as long as the helper does.
+    """
+    os.makedirs(APP_DIR, exist_ok=True)
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in helper_files():
+        local_copy(os.path.join(here, name), os.path.join(APP_DIR, name))
+    shutil.copytree(server.WEB_DIR, os.path.join(APP_DIR, "web"), dirs_exist_ok=True)
+    os.makedirs(os.path.join(APP_DIR, "linux"), exist_ok=True)
+    local_copy(os.path.join(here, "linux", "omnitop-agent.py"), os.path.join(APP_DIR, "linux", "omnitop-agent.py"))
+    proc = _start_sudo(port)
+    if proc is not None:
+        return proc
+    # AppleScript string literals are double quoted; the shell sees the content as-is.
+    literal = _elevated_script(port).replace("\\", "\\\\").replace('"', '\\"')
+    ask = f'do shell script "{literal}" with administrator privileges'
+    return subprocess.Popen(["/usr/bin/osascript", "-e", ask],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
 def launch_elevated(exe: str, params: str, show: int = SW_HIDE) -> int | None:
-    """Start exe as administrator. Returns its process handle, or None if the user said no."""
+    """Start exe as administrator (Windows). Returns its process handle, or None if the user said no."""
     sei = SHELLEXECUTEINFOW()
     sei.cbSize = ctypes.sizeof(sei)
     sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI
@@ -233,11 +372,15 @@ def launch_elevated(exe: str, params: str, show: int = SW_HIDE) -> int | None:
     return sei.hProcess
 
 
-def wait_ready(url: str, proc: int, seconds: float) -> str:
+def wait_ready(url: str, proc, seconds: float) -> str:
     """'ready', 'exited' (the helper quit) or 'timeout'."""
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        if kernel32.WaitForSingleObject(proc, 0) == WAIT_OBJECT_0:
+        if IS_WIN:
+            gone = kernel32.WaitForSingleObject(proc, 0) == WAIT_OBJECT_0
+        else:
+            gone = proc.poll() is not None
+        if gone:
             return "exited"
         try:
             with _local.open(url + "api/info", timeout=1):
@@ -245,6 +388,15 @@ def wait_ready(url: str, proc: int, seconds: float) -> str:
         except OSError:
             time.sleep(0.2)
     return "timeout"
+
+
+def helper_cancelled(proc) -> bool:
+    """True if the macOS administrator prompt was answered with No."""
+    try:
+        err = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
+    except OSError:
+        err = ""
+    return proc.returncode != 0 and ("cancel" in err.lower() or "-128" in err)
 
 
 def describe(exc: BaseException) -> str:
@@ -270,16 +422,28 @@ def run_capture(port: int, parent_pid: int, settings_path: str) -> int:
         return 1
 
     def watch_parent():
-        handle = kernel32.OpenProcess(SYNCHRONIZE, False, parent_pid) if parent_pid else None
-        if handle:
-            kernel32.WaitForSingleObject(handle, INFINITE)
-            kernel32.CloseHandle(handle)
+        if IS_WIN:
+            handle = kernel32.OpenProcess(SYNCHRONIZE, False, parent_pid) if parent_pid else None
+            if handle:
+                kernel32.WaitForSingleObject(handle, INFINITE)
+                kernel32.CloseHandle(handle)
+            else:
+                # Can't see the window's process (for example when a different
+                # administrator account approved the prompt): quit once no window
+                # has been connected for 30 seconds instead.
+                while srv.hub.viewers() or time.monotonic() - srv.hub.last_change < 30:
+                    time.sleep(1)
         else:
-            # Can't see the window's process (for example when a different
-            # administrator account approved the prompt): quit once no window
-            # has been connected for 30 seconds instead.
-            while srv.hub.viewers() or time.monotonic() - srv.hub.last_change < 30:
+            # Same user, root can always see the window's process.
+            while parent_pid:
+                try:
+                    os.kill(parent_pid, 0)
+                except OSError:
+                    break
                 time.sleep(1)
+            if not parent_pid:
+                while srv.hub.viewers() or time.monotonic() - srv.hub.last_change < 30:
+                    time.sleep(1)
         srv.shutdown()
 
     threading.Thread(target=watch_parent, name="watch-parent", daemon=True).start()
@@ -295,10 +459,10 @@ def console():
     """Something to print with, if this was started from a console; else None."""
     if not FROZEN:
         return print if sys.stdout else None
-    if not kernel32.AttachConsole(wintypes.DWORD(-1)):      # the parent's
+    if IS_WIN and not kernel32.AttachConsole(wintypes.DWORD(-1)):   # the parent's
         return None
     try:
-        out = open("CONOUT$", "w", encoding="utf-8", buffering=1)   # noqa: SIM115 - for as long as this runs
+        out = open("CONOUT$" if IS_WIN else "/dev/tty", "w", encoding="utf-8", buffering=1)   # noqa: SIM115 - for as long as this runs
     except OSError:
         return None
     return lambda text: print(text, file=out)
@@ -313,6 +477,32 @@ def run_agent(listen: str, port: int) -> int:
 
 def manage_agent(action: str, port: int) -> int:
     """Install or uninstall the agent, asking for administrator rights if need be."""
+    if not IS_WIN:
+        if not server.is_admin():
+            # Elevate a copy in the app data folder: elevated processes can't
+            # always read the app's own folder (Documents needs permission).
+            os.makedirs(APP_DIR, exist_ok=True)
+            here = os.path.dirname(os.path.abspath(__file__))
+            for name in helper_files():
+                local_copy(os.path.join(here, name), os.path.join(APP_DIR, name))
+            copy = os.path.join(APP_DIR, "desktop.py")
+            inner = f"{sys.executable} {shlex.quote(copy)} --{action}-agent --agent-port {port}"
+            literal = inner.replace("\\", "\\\\").replace('"', '\\"')
+            ask = f'do shell script "{literal}" with administrator privileges'
+            done = subprocess.run(["/usr/bin/osascript", "-e", ask], capture_output=True,
+                                  text=True, errors="replace", timeout=300)
+            out = (done.stdout or "").strip() or (done.stderr or "").strip()
+            if done.returncode and not out:
+                out = "Nothing was changed: the password dialog was cancelled, or the command failed."
+            if out:
+                if FROZEN and not sys.stdout:
+                    error_dialog(out)
+                else:
+                    (console() or print)(out)
+            return done.returncode
+        text = agent.install(sys.executable, port, server.VERSION) if action == "install" else agent.uninstall()
+        (console() or print)(text)
+        return 0
     if not FROZEN:
         raise SystemExit("Installing the agent needs omniTop.exe. From source, run: python desktop.py --agent")
     if not server.is_admin():
@@ -364,7 +554,7 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><style>
 {colors}
 html, body {{ height: 100%; margin: 0 }}
 body {{ display: grid; place-items: center; background: var(--bg); color: var(--text);
-       font: 15px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif }}
+       font: 15px/1.5 -apple-system, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif }}
 {intro}
 .intro {{ animation: none; cursor: default }}       /* here it stays until the app's page replaces it */
 .status {{ max-width: 520px; padding: 0 24px; text-align: center; opacity: 0; transition: opacity .3s }}
@@ -470,11 +660,13 @@ def intro_parts() -> tuple[str, str]:
     except (OSError, ValueError):
         return "", ""                         # the first page just says what's happening
 
-
 def show_file(path: str) -> None:
     """Open the file's folder with the file selected."""
-    explorer = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "explorer.exe")
-    subprocess.Popen(f'"{explorer}" /select,"{path}"')
+    if IS_WIN:
+        explorer = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "explorer.exe")
+        subprocess.Popen(f'"{explorer}" /select,"{path}"')
+    else:
+        subprocess.Popen(["open", "-R", path])
 
 
 class App:
@@ -504,8 +696,8 @@ class App:
         self.window.events.closing += self.on_closing
         # Not private mode, so the page's settings (sample rate, hiding own
         # traffic) are still there next time.
-        webview.start(self.boot, gui="edgechromium", private_mode=False,
-                      storage_path=os.path.join(APP_DIR, "webview"))
+        webview.start(self.boot, gui="edgechromium" if IS_WIN else None, private_mode=False,
+                      storage_path=os.path.join(APP_DIR, "webview") if IS_WIN else None)
         if self.srv:
             self.srv.shutdown()
         return 0
@@ -548,7 +740,7 @@ class App:
         elif server.is_admin():
             self.start_here("live")
         else:
-            self.intro_over.wait(INTRO_WAIT)       # Windows' prompt would hide the intro
+            self.intro_over.wait(INTRO_WAIT)       # the prompt would hide the intro
             self.start_helper()
 
     # The first page, when its intro has ended.
@@ -595,15 +787,19 @@ class App:
 
     # The T key.
     def set_on_top(self, on) -> None:
-        """Keep the window above others. Called from the page on a pywebview worker thread.
-
-        pywebview's own `window.on_top` sets the form's TopMost property straight from
-        this thread. That property call keeps Python's lock while Windows waits on the
-        window's thread, which needs the lock for pywebview's event handlers: a deadlock
-        that freezes the window. Invoke runs the change on the window's thread instead,
-        and releases the lock while it waits.
-        """
+        """Keep the window above others. Called from the page on a pywebview worker thread."""
         on = bool(on)
+        if not IS_WIN:
+            try:
+                self.window.on_top = on      # pywebview marshals this to the GUI thread
+            except Exception:
+                pass
+            return
+        # pywebview's own `window.on_top` sets the form's TopMost property straight from
+        # this thread. That property call keeps Python's lock while Windows waits on the
+        # window's thread, which needs the lock for pywebview's event handlers: a deadlock
+        # that freezes the window. Invoke runs the change on the window's thread instead,
+        # and releases the lock while it waits.
         try:
             from System import Func, Type
             from webview.platforms.winforms import BrowserView
@@ -635,13 +831,14 @@ class App:
                 with open(THEME_FILE, "w", encoding="utf-8") as f:
                     f.write(choice)
             except OSError:
-                pass                                # it opens in Windows' colors next time, then follows
+                pass                                # it opens in the system's colors next time, then follows
 
     # Add machine's instructions: the files the other machine needs.
     def save_linux_agent(self) -> dict:
         """Put omnitop-agent.py in the Downloads folder and show it there. {"path"} or {"error"}."""
         try:
-            path = os.path.join(agent.known_folder(agent.DOWNLOADS), "omnitop-agent.py")
+            downloads = agent.known_folder(agent.DOWNLOADS) if IS_WIN else os.path.expanduser("~/Downloads")
+            path = os.path.join(downloads, "omnitop-agent.py")
             shutil.copyfile(server.LINUX_AGENT, path)
             show_file(path)
         except OSError as exc:
@@ -675,27 +872,33 @@ class App:
             return
         try:
             self.show("Waiting for administrator permission…",
-                      "Live capture reads Windows' own network event trace, which needs "
-                      "administrator rights. Approve the Windows prompt to continue.")
+                      "Live capture reads the network traffic directly, which needs administrator "
+                      "rights. Approve the " + ("Windows prompt" if IS_WIN else "macOS prompt") + " to continue.")
             port = server.free_port(server.DEFAULT_PORT)
             try:
                 os.remove(ERROR_FILE)
             except OSError:
                 pass
+            proc = None
             try:
-                exe, params = helper_command(port)
-                proc = launch_elevated(exe, params)
+                if IS_WIN:
+                    exe, params = helper_command(port)
+                    proc = launch_elevated(exe, params)
+                else:
+                    proc = launch_elevated_mac(port)
             except OSError as exc:
                 self.show("Live capture couldn't start.", describe(exc), buttons=True)
                 return
             if proc is None:
                 self.show("Live capture needs administrator rights.",
-                          "Windows didn't grant them, so nothing is being captured.", buttons=True)
+                          ("Windows" if IS_WIN else "macOS") + " didn't grant them, so nothing is being captured.",
+                          buttons=True)
                 return
             self.show("Starting live capture…")
             url = f"http://127.0.0.1:{port}/"
             state = wait_ready(url, proc, 60)
-            kernel32.CloseHandle(proc)
+            if IS_WIN:
+                kernel32.CloseHandle(proc)
             if state == "ready":
                 self.open_app(url)
                 return
@@ -704,7 +907,10 @@ class App:
                     reason = f.read().strip()
             except OSError:
                 reason = ""
-            if state == "exited":
+            if not IS_WIN and helper_cancelled(proc):
+                self.show("Live capture needs administrator rights.",
+                          "macOS didn't grant them, so nothing is being captured.", buttons=True)
+            elif state == "exited":
                 self.show("Live capture couldn't start.",
                           reason or "The capture process stopped before it was ready.", buttons=True)
             else:
@@ -715,6 +921,16 @@ class App:
 
 
 # ---------------------------------------------------------------------------
+
+def error_dialog(text: str) -> None:
+    """A windowed exe/app has no console to print to."""
+    if IS_WIN:
+        user32.MessageBoxW(None, text, TITLE, MB_ICONERROR)
+    else:
+        subprocess.run(["/usr/bin/osascript", "-e",
+                        f'display dialog {shlex.quote(text)} with title "{TITLE}"'],
+                       capture_output=True, timeout=30)
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Live view of this PC and of remote machines.")
@@ -753,9 +969,9 @@ if __name__ == "__main__":
     except SystemExit as stop:
         code = stop.code if isinstance(stop.code, int) else 1
         if isinstance(stop.code, str) and can_ask():
-            user32.MessageBoxW(None, stop.code, TITLE, MB_ICONERROR)
+            error_dialog(stop.code)
     except BaseException:  # noqa: BLE001 - a windowed exe has no console to print to
         if can_ask():
-            user32.MessageBoxW(None, traceback.format_exc(limit=6), TITLE + " crashed", MB_ICONERROR)
+            error_dialog(traceback.format_exc(limit=6))
         code = 1
     sys.exit(code)

@@ -25,9 +25,13 @@ import os
 import random
 import socket
 import struct
+import sys
 import threading
 import time
 from ctypes import wintypes
+
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
 
 AF_INET, AF_INET6 = 2, 23
 TCP, UDP = 0, 1
@@ -43,63 +47,64 @@ MAX_CONNS = 6        # connections listed per process
 # Win32 (ctypes)
 # ---------------------------------------------------------------------------
 
-_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-_k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-_k32.OpenProcess.restype = wintypes.HANDLE
-_k32.CloseHandle.argtypes = [wintypes.HANDLE]
-_k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
-                                            ctypes.POINTER(wintypes.DWORD)]
-_k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-_k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
-_k32.GetProcessTimes.restype = wintypes.BOOL
-_k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-_k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-_k32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
-_k32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
-_k32.QueryDosDeviceW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
-_k32.QueryDosDeviceW.restype = wintypes.DWORD
+if IS_WIN:
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _k32.OpenProcess.restype = wintypes.HANDLE
+    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                                ctypes.POINTER(wintypes.DWORD)]
+    _k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    _k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    _k32.GetProcessTimes.restype = wintypes.BOOL
+    _k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    _k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    _k32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+    _k32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+    _k32.QueryDosDeviceW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    _k32.QueryDosDeviceW.restype = wintypes.DWORD
 
-_nt = ctypes.WinDLL("ntdll")
-_nt.NtQuerySystemInformation.argtypes = [wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)]
-_nt.NtQuerySystemInformation.restype = ctypes.c_long
+    _nt = ctypes.WinDLL("ntdll")
+    _nt.NtQuerySystemInformation.argtypes = [wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)]
+    _nt.NtQuerySystemInformation.restype = ctypes.c_long
 
-_adv = ctypes.WinDLL("advapi32", use_last_error=True)
-_adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
-_adv.OpenProcessToken.restype = wintypes.BOOL
-_adv.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
-                                     ctypes.POINTER(wintypes.DWORD)]
-_adv.GetTokenInformation.restype = wintypes.BOOL
-_adv.LookupAccountSidW.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p, wintypes.LPWSTR,
-                                   ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR,
-                                   ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(ctypes.c_int)]
-_adv.LookupAccountSidW.restype = wintypes.BOOL
-_adv.OpenSCManagerW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
-_adv.OpenSCManagerW.restype = wintypes.HANDLE
-_adv.EnumServicesStatusExW.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.DWORD, wintypes.DWORD,
-                                       ctypes.c_void_p, wintypes.DWORD,
-                                       ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
-                                       ctypes.POINTER(wintypes.DWORD), wintypes.LPCWSTR]
-_adv.EnumServicesStatusExW.restype = wintypes.BOOL
-_adv.CloseServiceHandle.argtypes = [wintypes.HANDLE]
+    _adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    _adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    _adv.OpenProcessToken.restype = wintypes.BOOL
+    _adv.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                         ctypes.POINTER(wintypes.DWORD)]
+    _adv.GetTokenInformation.restype = wintypes.BOOL
+    _adv.LookupAccountSidW.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p, wintypes.LPWSTR,
+                                       ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR,
+                                       ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(ctypes.c_int)]
+    _adv.LookupAccountSidW.restype = wintypes.BOOL
+    _adv.OpenSCManagerW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+    _adv.OpenSCManagerW.restype = wintypes.HANDLE
+    _adv.EnumServicesStatusExW.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.DWORD, wintypes.DWORD,
+                                           ctypes.c_void_p, wintypes.DWORD,
+                                           ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+                                           ctypes.POINTER(wintypes.DWORD), wintypes.LPCWSTR]
+    _adv.EnumServicesStatusExW.restype = wintypes.BOOL
+    _adv.CloseServiceHandle.argtypes = [wintypes.HANDLE]
 
-_iph = ctypes.WinDLL("iphlpapi")
-for _fn in (_iph.GetExtendedTcpTable, _iph.GetExtendedUdpTable):
-    _fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), wintypes.BOOL, wintypes.ULONG,
-                    ctypes.c_int, wintypes.ULONG]
-    _fn.restype = wintypes.DWORD
-_iph.GetUnicastIpAddressTable.argtypes = [wintypes.USHORT, ctypes.POINTER(ctypes.c_void_p)]
-_iph.GetUnicastIpAddressTable.restype = wintypes.DWORD
-_iph.FreeMibTable.argtypes = [ctypes.c_void_p]
-_iph.FreeMibTable.restype = None
+    _iph = ctypes.WinDLL("iphlpapi")
+    for _fn in (_iph.GetExtendedTcpTable, _iph.GetExtendedUdpTable):
+        _fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), wintypes.BOOL, wintypes.ULONG,
+                        ctypes.c_int, wintypes.ULONG]
+        _fn.restype = wintypes.DWORD
+    _iph.GetUnicastIpAddressTable.argtypes = [wintypes.USHORT, ctypes.POINTER(ctypes.c_void_p)]
+    _iph.GetUnicastIpAddressTable.restype = wintypes.DWORD
+    _iph.FreeMibTable.argtypes = [ctypes.c_void_p]
+    _iph.FreeMibTable.restype = None
 
-_ver = ctypes.WinDLL("version")
-_ver.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
-_ver.GetFileVersionInfoSizeW.restype = wintypes.DWORD
-_ver.GetFileVersionInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
-_ver.GetFileVersionInfoW.restype = wintypes.BOOL
-_ver.VerQueryValueW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p),
-                                ctypes.POINTER(wintypes.UINT)]
-_ver.VerQueryValueW.restype = wintypes.BOOL
+    _ver = ctypes.WinDLL("version")
+    _ver.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+    _ver.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+    _ver.GetFileVersionInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+    _ver.GetFileVersionInfoW.restype = wintypes.BOOL
+    _ver.VerQueryValueW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p),
+                                    ctypes.POINTER(wintypes.UINT)]
+    _ver.VerQueryValueW.restype = wintypes.BOOL
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TOKEN_QUERY = 0x0008
@@ -121,10 +126,162 @@ class PROCESSENTRY32W(ctypes.Structure):
                 ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
 
 
-_k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-_k32.Process32FirstW.restype = wintypes.BOOL
-_k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-_k32.Process32NextW.restype = wintypes.BOOL
+if IS_WIN:
+    _k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    _k32.Process32FirstW.restype = wintypes.BOOL
+    _k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    _k32.Process32NextW.restype = wintypes.BOOL
+
+
+# ---------------------------------------------------------------------------
+# macOS (ctypes)
+# ---------------------------------------------------------------------------
+
+if IS_MAC:
+    _libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    _libproc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint]
+    _libproc.proc_pidpath.restype = ctypes.c_int
+    _libproc.proc_name.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    _libproc.proc_name.restype = ctypes.c_int
+
+_libc = None
+
+
+def _system_libc() -> ctypes.CDLL:
+    global _libc
+    if _libc is None:
+        _libc = ctypes.CDLL(None, use_errno=True)
+    return _libc
+
+
+def sysctl_raw(name: str) -> bytes:
+    """The value of one sysctl by name, as raw bytes (macOS); b"" if unreadable."""
+    if not IS_MAC:
+        return b""
+    libc = _system_libc()
+    size = ctypes.c_size_t(0)
+    if libc.sysctlbyname(name.encode(), None, ctypes.byref(size), None, 0) or not size.value:
+        return b""
+    # A quarter again: the table can grow between the two calls.
+    room = ctypes.c_size_t(int(size.value * 1.25) + 64)
+    buf = ctypes.create_string_buffer(room.value)
+    if libc.sysctlbyname(name.encode(), buf, ctypes.byref(room), None, 0):
+        return b""
+    return buf.raw[:room.value]
+
+
+_name_cache: dict[int, tuple[str, float]] = {}
+
+
+def process_name(pid: int) -> str:
+    """The name a process runs as, without its path (macOS; proc_pidpath).
+
+    The executable's file name, as ps shows it — clearer than the kernel's
+    task name, which some programs set to odd strings (Claude Code's is its
+    version number). Falls back to proc_name when the path is unreadable.
+    """
+    if pid <= 0 or not IS_MAC:
+        return ""
+    now = time.monotonic()
+    hit = _name_cache.get(pid)
+    if hit and now - hit[1] < 30:
+        return hit[0]
+    buf = ctypes.create_string_buffer(2048)
+    name = ""
+    if _libproc.proc_pidpath(pid, buf, len(buf)) > 0:
+        name = os.path.basename(buf.value.decode("utf-8", "replace"))
+    elif _libproc.proc_name(pid, buf, len(buf)) > 0:
+        name = buf.value.decode("utf-8", "replace")
+    _name_cache[pid] = (name, now)
+    return name
+
+
+# kinfo_proc, as returned by sysctl kern.proc.all on 64-bit macOS: the record
+# size and the three fields the process tree needs, offsets checked against
+# this machine's processes.
+KINFO_PROC = 648
+KIP_START, KIP_PID, KIP_PPID = 0, 40, 560
+
+
+def process_tree(roots) -> frozenset[int]:
+    """The given processes and everything they started that's still running (macOS).
+
+    Like server.py's Windows version: walks the parent→child relation of every
+    running process, keeping only descendants that didn't start before their
+    parent (process IDs get reused).
+    """
+    raw = sysctl_raw("kern.proc.all")
+    n = len(raw) // KINFO_PROC
+    if not n or n * KINFO_PROC != len(raw):
+        return frozenset(roots)
+    info: dict[int, tuple[int, int]] = {}
+    children: dict[int, list[int]] = {}
+    for i in range(n):
+        rec = raw[i * KINFO_PROC:(i + 1) * KINFO_PROC]
+        pid = struct.unpack_from("<i", rec, KIP_PID)[0]
+        ppid = struct.unpack_from("<i", rec, KIP_PPID)[0]
+        info[pid] = (ppid, struct.unpack_from("<I", rec, KIP_START)[0])
+        children.setdefault(ppid, []).append(pid)
+    if not all(pid in info for pid in roots):
+        return frozenset(roots)     # layout mismatch: don't guess
+    started = {pid: info[pid][1] for pid in roots if pid in info}
+    todo = list(started)
+    while todo:
+        parent = todo.pop()
+        for child in children.get(parent, ()):
+            if child in started:
+                continue
+            child_started = info[child][1]
+            if child_started >= started[parent]:
+                started[child] = child_started
+                todo.append(child)
+    return frozenset(started)
+
+
+# net.inet.{tcp,udp}.pcblist_n: the kernel's socket tables as tagged records,
+# each (u32 len, u32 kind) prefixed and 8-byte aligned. Every live socket is a
+# group of records: its INPCB record (kind 16: ports, address family flag,
+# addresses) followed by its SOCKET record (kind 1: uid, pid). kind 349/95
+# records (tcp/udp) bracket the list. Offsets checked against this machine's
+# sockets, IPv4, IPv6 and dual-stack. Unprivileged reads return only the
+# calling process's sockets; capture runs as root to see them all.
+XSO_INPCB, XSO_SOCKET = 16, 1
+
+
+def _pcblist_n(name: str) -> list[tuple]:
+    """One socket table: (lport, fport, vflag, laddr, faddr, pid) per socket.
+
+    Ports are ints, laddr/faddr are the records' 16-byte address slots: an
+    IPv4 address occupies the last 4 bytes, an IPv6 address all 16. vflag is
+    the INPCB's address-family flags (1 = IPv4, 2 = IPv6, 3 = both).
+    """
+    raw = sysctl_raw(name)
+    out: list[tuple] = []
+    if not raw:
+        return out
+    pending: deque[tuple] = deque()
+    off, n = 0, len(raw)
+    while off + 8 <= n:
+        rl, kind = struct.unpack_from("<II", raw, off)
+        if rl < 8 or off + ((rl + 7) & ~7) > n:
+            break
+        rec = raw[off:off + rl]
+        off += (rl + 7) & ~7
+        if kind == XSO_INPCB and rl >= 80:
+            fport, lport = struct.unpack_from(">HH", rec, 16)
+            pending.append((lport, fport, rec[44], rec[64:80], rec[48:64]))
+        elif kind == XSO_SOCKET and rl >= 72 and pending:
+            lport, fport, vflag, laddr, faddr = pending.popleft()
+            out.append((lport, fport, vflag, laddr, faddr,
+                        struct.unpack_from("<I", rec, 68)[0]))
+    return out
+
+
+def _slot_ip(slot: bytes, vflag: int) -> str:
+    """The text form of one 16-byte address slot; IPv4 iff the socket can use it."""
+    if vflag & 1 and not any(slot[:12]):
+        return _ip(slot[12:16], AF_INET)
+    return _ip(slot, AF_INET6)
 
 
 class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
@@ -162,6 +319,18 @@ def _table(fn, family: int, table_class: int) -> bytes:
 def connections() -> list[dict]:
     """Every TCP connection and listener, and every UDP endpoint, with its process."""
     out = []
+    if IS_MAC:
+        # TCP states here are approximations (the tables don't say more without
+        # the TCPCB records): bound sockets look like listeners, the rest like
+        # established. Good enough for what the view does with them.
+        for lport, fport, vflag, laddr, faddr, pid in _pcblist_n("net.inet.tcp.pcblist_n"):
+            out.append({"proto": TCP, "state": LISTEN if not fport else 5, "pid": pid,
+                        "lip": _slot_ip(laddr, vflag), "lport": lport,
+                        "rip": _slot_ip(faddr, vflag), "rport": fport})
+        for lport, fport, vflag, laddr, faddr, pid in _pcblist_n("net.inet.udp.pcblist_n"):
+            out.append({"proto": UDP, "state": 0, "pid": pid,
+                        "lip": _slot_ip(laddr, vflag), "lport": lport, "rip": "", "rport": 0})
+        return out
     raw = _table(_iph.GetExtendedTcpTable, AF_INET, TCP_TABLE_OWNER_PID_ALL)
     if raw:
         for i in range(struct.unpack_from("<I", raw)[0]):

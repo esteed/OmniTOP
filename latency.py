@@ -36,6 +36,7 @@ TIMEOUT_MS = 1000            # a reply that takes longer is lost
 MIN_MS, MAX_MS = 100, 10000  # between round trips to one site, from one adapter
 SITE_MS = 500                # what the app asks for
 SITES = (("google", "Google", "google.com"), ("microsoft", "Microsoft", "microsoft.com"), ("att", "AT&T", "att.com"))
+IS_MAC = sys.platform == "darwin"      # macOS: addresses come from getifaddrs, not the IP helper tables
 GATEWAY = "gateway"          # the site of 2.2's agents' rows
 LOOK_EVERY = 2.0             # seconds between looks at which adapters and gateways there are
 RESOLVE_EVERY = 300.0        # and between looking up the sites' addresses
@@ -283,6 +284,65 @@ if sys.platform == "win32":
             if self.h:
                 _ip.IcmpCloseHandle(self.h)
                 self.h = None
+
+
+def _prefix_len(mask: bytes) -> int:
+    """Bits set from the left of a netmask's four bytes."""
+    n = 0
+    for b in mask:
+        if b == 0xFF:
+            n += 8
+        else:
+            while b & 0x80:
+                n += 1
+                b = (b << 1) & 0xFF
+            break
+    return n
+
+
+if IS_MAC:
+    def addresses() -> dict[int, list[tuple[str, int]]]:
+        """Adapter index -> its IPv4 addresses that can be sent from, with their prefix lengths.
+
+        discover.py's own_networks() pairs these with perfmon.adapters(), whose macOS
+        adapters are keyed by interface index, so getifaddrs it is. The Windows table
+        lives on Prober and is aliased on the other platforms.
+        """
+        class Ifaddrs(ctypes.Structure):
+            _fields_ = [("ifa_next", ctypes.c_void_p), ("ifa_name", ctypes.c_char_p),
+                        ("ifa_flags", ctypes.c_uint), ("ifa_addr", ctypes.c_void_p),
+                        ("ifa_netmask", ctypes.c_void_p), ("ifa_dstaddr", ctypes.c_void_p),
+                        ("ifa_data", ctypes.c_void_p)]
+        libc = ctypes.CDLL("libSystem.B.dylib")
+        libc.getifaddrs.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        libc.getifaddrs.restype = ctypes.c_int
+        libc.freeifaddrs.argtypes = [ctypes.c_void_p]
+        libc.if_nametoindex.argtypes = [ctypes.c_char_p]
+        libc.if_nametoindex.restype = ctypes.c_uint
+        head = ctypes.c_void_p()
+        if libc.getifaddrs(ctypes.byref(head)):
+            return {}
+        out: dict[int, list[tuple[str, int]]] = {}
+        try:
+            p = head.value                          # c_void_p fields read back as plain ints
+            while p:
+                ifa = Ifaddrs.from_address(p)
+                p = ifa.ifa_next
+                name = ifa.ifa_name
+                if not (name and ifa.ifa_addr and ifa.ifa_netmask):
+                    continue
+                addr = ctypes.string_at(ifa.ifa_addr, 16)
+                if addr[0] != 16 or addr[1] != 2:          # a 16-byte sockaddr_in (AF_INET)
+                    continue
+                idx = libc.if_nametoindex(name)
+                if idx:
+                    mask = ctypes.string_at(ifa.ifa_netmask, 16)
+                    out.setdefault(idx, []).append((socket.inet_ntoa(addr[4:8]), _prefix_len(mask[4:8])))
+        finally:
+            libc.freeifaddrs(head.value)
+        return out
+else:
+    addresses = Prober.addresses
 
 
 class Echoes:

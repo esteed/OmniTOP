@@ -14,6 +14,11 @@
   memory anything is stored, so the view fills GPU memory in order.
 - CPU: overall utilization (GetSystemTimes).
 
+On macOS the same fields come from the mach host statistics (page lists),
+proc_pid_rusage (per-program memory), vm.swapusage (commit, page files) and
+IOReport (GPU utilization); there is no page-database map, and GPU memory is
+unified, so the map and the GPU memory section don't apply.
+
 Run directly (python sysmon.py) to print one sample as JSON.
 """
 from __future__ import annotations
@@ -21,13 +26,13 @@ from __future__ import annotations
 import ctypes
 import json
 import math
+import os
 import random
 import re
 import struct
 import sys
 import threading
 import time
-import winreg
 from array import array
 from ctypes import wintypes
 
@@ -43,6 +48,12 @@ DIMMS_EVERY = 2.0            # seconds between copies of the memory modules and 
 
 ULONG = wintypes.ULONG
 DWORD = wintypes.DWORD
+
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+
+if IS_WIN:
+    import winreg
 
 
 def _nt_error(status: int) -> str:
@@ -87,10 +98,11 @@ class MEMORYSTATUSEX(ctypes.Structure):
                 ("ullAvailVirtual", ctypes.c_uint64), ("ullAvailExtendedVirtual", ctypes.c_uint64)]
 
 
-_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-_k32.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(MEMORYSTATUSEX)]
-_k32.GetPhysicallyInstalledSystemMemory.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
-_k32.GetSystemTimes.argtypes = [ctypes.POINTER(wintypes.FILETIME)] * 3
+if IS_WIN:
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(MEMORYSTATUSEX)]
+    _k32.GetPhysicallyInstalledSystemMemory.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
+    _k32.GetSystemTimes.argtypes = [ctypes.POINTER(wintypes.FILETIME)] * 3
 
 
 class PERFORMANCE_INFORMATION(ctypes.Structure):
@@ -102,7 +114,8 @@ class PERFORMANCE_INFORMATION(ctypes.Structure):
                 ("HandleCount", DWORD), ("ProcessCount", DWORD), ("ThreadCount", DWORD)]
 
 
-_k32.K32GetPerformanceInfo.argtypes = [ctypes.POINTER(PERFORMANCE_INFORMATION), DWORD]
+if IS_WIN:
+    _k32.K32GetPerformanceInfo.argtypes = [ctypes.POINTER(PERFORMANCE_INFORMATION), DWORD]
 
 
 def commit_status() -> dict | None:
@@ -650,9 +663,10 @@ class SYSTEM_PAGEFILE_INFORMATION(ctypes.Structure):
 
 
 SystemPageFileInformation = 18
-_ntq = ctypes.WinDLL("ntdll").NtQuerySystemInformation
-_ntq.argtypes = [ULONG, ctypes.c_void_p, ULONG, ctypes.POINTER(ULONG)]
-_ntq.restype = ctypes.c_long
+if IS_WIN:
+    _ntq = ctypes.WinDLL("ntdll").NtQuerySystemInformation
+    _ntq.argtypes = [ULONG, ctypes.c_void_p, ULONG, ctypes.POINTER(ULONG)]
+    _ntq.restype = ctypes.c_long
 
 
 def page_files() -> list[list]:
@@ -1022,6 +1036,492 @@ class CompressionStore:
 
 
 # ---------------------------------------------------------------------------
+# macOS: the mach equivalents. There's no page-database map (RamMap is
+# Windows-only); page lists come from the mach host statistics, per-program
+# memory from proc_pid_rusage, commit and page files from vm.swapusage, and
+# GPU utilization from IOReport's GPU performance states.
+# ---------------------------------------------------------------------------
+
+if IS_MAC:
+    import subprocess
+
+    import netwatch
+
+    PAGE = os.sysconf("SC_PAGESIZE")   # 16384 on Apple silicon; 4096 on Intel Macs
+
+    _mach = ctypes.CDLL(None, use_errno=True)
+    _mach.mach_host_self.restype = ctypes.c_uint32
+    _mach.mach_task_self_ = ctypes.c_uint32.in_dll(_mach, "mach_task_self_")
+    _mach.host_processor_info.argtypes = [ctypes.c_uint32, ctypes.c_int,
+                                          ctypes.POINTER(ctypes.c_uint32),
+                                          ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32)),
+                                          ctypes.POINTER(ctypes.c_uint32)]
+    _mach.host_processor_info.restype = ctypes.c_int
+    _mach.host_statistics64.argtypes = [ctypes.c_uint32, ctypes.c_int,
+                                        ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32)]
+    _mach.host_statistics64.restype = ctypes.c_int
+    _mach.vm_deallocate.argtypes = [ctypes.c_uint32, ctypes.c_uint64, ctypes.c_uint64]
+    _mach.vm_deallocate.restype = ctypes.c_int
+
+    PROCESSOR_CPU_LOAD_INFO = 2   # host_processor_info flavor: per-core tick counters
+    HOST_VM_INFO64 = 4            # host_statistics64 flavor: vm_statistics64
+    HOST_VM_INFO64_COUNT = 104    # its size in natural_t units (mach/vm_statistics.h)
+
+    _NAT = ctypes.c_uint32 * HOST_VM_INFO64_COUNT
+
+    _UTF8 = 0x08000100
+
+    def _decl(lib, name: str, args, res):
+        fn = getattr(lib, name)
+        fn.argtypes, fn.restype = args, res
+        return fn
+
+    _cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    _cf_str = _decl(_cf, "CFStringCreateWithCString", [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32], ctypes.c_void_p)
+    _cf_text = _decl(_cf, "CFStringGetCString", [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32], ctypes.c_bool)
+    _cf_dict_count = _decl(_cf, "CFDictionaryGetCount", [ctypes.c_void_p], ctypes.c_long)
+    _cf_dict_copy = _decl(_cf, "CFDictionaryCreateMutableCopy", [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p], ctypes.c_void_p)
+    _cf_dict_get = _decl(_cf, "CFDictionaryGetValue", [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_void_p)
+    _cf_array_count = _decl(_cf, "CFArrayGetCount", [ctypes.c_void_p], ctypes.c_long)
+    _cf_array_get = _decl(_cf, "CFArrayGetValueAtIndex", [ctypes.c_void_p, ctypes.c_long], ctypes.c_void_p)
+    _cf_release = _decl(_cf, "CFRelease", [ctypes.c_void_p], None)
+
+    _iop = ctypes.CDLL("/usr/lib/libIOReport.dylib")
+    _iop_channels = _decl(_iop, "IOReportCopyChannelsInGroup", [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64], ctypes.c_void_p)
+    _iop_subscribe = _decl(_iop, "IOReportCreateSubscription", [ctypes.c_void_p, ctypes.c_void_p,
+                                                                ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint64,
+                                                                ctypes.c_void_p], ctypes.c_void_p)
+    _iop_sample = _decl(_iop, "IOReportCreateSamples", [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p], ctypes.c_void_p)
+    _iop_delta = _decl(_iop, "IOReportCreateSamplesDelta", [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p], ctypes.c_void_p)
+    _iop_group = _decl(_iop, "IOReportChannelGetGroup", [ctypes.c_void_p], ctypes.c_void_p)
+    _iop_channel = _decl(_iop, "IOReportChannelGetChannelName", [ctypes.c_void_p], ctypes.c_void_p)
+    _iop_unit = _decl(_iop, "IOReportChannelGetUnitLabel", [ctypes.c_void_p], ctypes.c_void_p)
+    _iop_states = _decl(_iop, "IOReportStateGetCount", [ctypes.c_void_p], ctypes.c_int32)
+    _iop_state_name = _decl(_iop, "IOReportStateGetNameForIndex", [ctypes.c_void_p, ctypes.c_int32], ctypes.c_void_p)
+    _iop_state_res = _decl(_iop, "IOReportStateGetResidency", [ctypes.c_void_p, ctypes.c_int32], ctypes.c_int64)
+    _iop_simple = _decl(_iop, "IOReportSimpleGetIntegerValue", [ctypes.c_void_p, ctypes.c_uint64], ctypes.c_int64)
+
+    _iok = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+    _iosvc_match = _decl(_iok, "IOServiceMatching", [ctypes.c_char_p], ctypes.c_void_p)
+    _iosvc_all = _decl(_iok, "IOServiceGetMatchingServices", [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int)
+    _ioiter_next = _decl(_iok, "IOIteratorNext", [ctypes.c_uint32], ctypes.c_uint32)
+    _ioobj_release = _decl(_iok, "IOObjectRelease", [ctypes.c_uint32], ctypes.c_int)
+    _ioprop = _decl(_iok, "IORegistryEntryCreateCFProperty", [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32], ctypes.c_void_p)
+    _cfnum_get = _decl(_cf, "CFNumberGetValue", [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p], ctypes.c_bool)
+
+    def _cfstring(ref) -> str:
+        buf = ctypes.create_string_buffer(256)
+        return buf.value.decode("utf-8", "replace") if (ref and _cf_text(ref, buf, 256, _UTF8)) else ""
+
+    def _vm_stats64() -> dict | None:
+        """The mach virtual-memory statistics, in pages, or None if unreadable.
+
+        Field offsets are vm_statistics64's (mach/vm_statistics.h); the values
+        were checked against vm_stat's output.
+        """
+        buf = _NAT()
+        count = ctypes.c_uint32(HOST_VM_INFO64_COUNT)
+        if _mach.host_statistics64(_mach.mach_host_self(), HOST_VM_INFO64, buf, ctypes.byref(count)):
+            return None
+        return {"free": buf[0], "active": buf[1], "inactive": buf[2], "wired": buf[3],
+                "purgeable": buf[22], "speculative": buf[23], "compressed": buf[32],
+                "file": buf[34], "anon": buf[35],
+                "swapped": struct.unpack_from("<Q", buf, 152)[0]}
+
+    def _sysctl_u64(name: str) -> int:
+        raw = netwatch.sysctl_raw(name)
+        return struct.unpack("<Q", raw[:8])[0] if len(raw) >= 8 else 0
+
+    def _chip_name() -> str:
+        return netwatch.sysctl_raw("machdep.cpu.brand_string").decode("utf-8", "replace").strip("\0 ") or "GPU"
+
+    def _gpu_stats() -> dict:
+        """The IOGPU node's PerformanceStatistics: per-engine utilization the
+        IOReport GPU Stats group doesn't carry — the Apple GPU's two real
+        engines, tiler (geometry) and renderer (fragments/compute) — plus the
+        wired memory holding the GPU's allocations and the pool it was carved
+        from. The node with the biggest allocation wins, so a Mac with more
+        than one GPU reports the one doing the work."""
+        it = ctypes.c_uint32()
+        if _iosvc_all(0, _iosvc_match(b"IOGPU"), ctypes.byref(it)) != 0:
+            return {}
+
+        def val(d, key: str):
+            v = _cf_dict_get(d, _cf_str(None, key.encode(), _UTF8))
+            x = ctypes.c_double()
+            return x.value if (v and _cfnum_get(v, 6, ctypes.byref(x))) else None
+
+        out, best = {}, -1
+        while True:
+            svc = _ioiter_next(it)
+            if not svc:
+                break
+            d = _ioprop(svc, _cf_str(None, b"PerformanceStatistics", _UTF8), None, 0)
+            _ioobj_release(svc)
+            if d:
+                alloc = val(d, "Alloc system memory") or 0
+                if alloc >= best:
+                    best = alloc
+                    out = {"tiler": val(d, "Tiler Utilization %"),
+                           "renderer": val(d, "Renderer Utilization %"),
+                           "wired": val(d, "In use system memory"), "alloc": alloc or None}
+                _cf_release(d)
+        return out
+
+    def memory_status() -> tuple[int, int, int]:
+        """(installed, usable, available) bytes. macOS has no installed/usable
+        gap; available is the free list, its speculative pages included."""
+        installed = _sysctl_u64("hw.memsize")
+        st = _vm_stats64()
+        return installed, installed, min(st["free"] * PAGE, installed) if st else 0
+
+    def _swap_usage() -> dict:
+        """The swap: {total, used} in bytes, from vm.swapusage.
+
+        The sysctl returns the xsw_usage struct — total, available, used, then
+        page size and flags. (sysctl's "total = ...M" text is the CLI's
+        formatting of these fields.)
+        """
+        raw = netwatch.sysctl_raw("vm.swapusage")
+        if len(raw) < 24:
+            return {}
+        total, avail, used = struct.unpack_from("<QQQ", raw, 0)
+        if not total:
+            return {}
+        return {"total": total, "used": used}
+
+    _commit_peak = 0
+
+    def commit_status() -> dict | None:
+        """Committed memory, macOS-style: anonymous memory promised to
+        programs, held in RAM, the compressor or swap. The limit is RAM plus
+        swap space; the peak is the largest seen since the server started."""
+        global _commit_peak
+        st = _vm_stats64()
+        swap = _swap_usage()
+        if not st or not swap:
+            return None
+        used = (st["anon"] + st["compressed"]) * PAGE + swap["used"]
+        _commit_peak = max(_commit_peak, used)
+        return {"used": used, "limit": _sysctl_u64("hw.memsize") + swap["total"], "peak": _commit_peak}
+
+    SWAP_PATH = "/System/Volumes/VM (encrypted swap)"
+
+    def page_files() -> list[list]:
+        """[[path, size, in use, peak use]]: macOS reports swap use only in
+        total, not per swap file, so one row carries it."""
+        swap = _swap_usage()
+        if not swap:
+            return []
+        return [[SWAP_PATH, swap["total"], swap["used"], swap["used"]]]
+
+    class CpuMonitor:
+        """The CPU busy fraction, from the mach per-core tick counters."""
+
+        def __init__(self) -> None:
+            self._last = self._times()
+
+        @staticmethod
+        def _times() -> tuple[int, int]:
+            n = ctypes.c_uint32()
+            info = ctypes.POINTER(ctypes.c_uint32)()
+            cnt = ctypes.c_uint32()
+            if _mach.host_processor_info(_mach.mach_host_self(), PROCESSOR_CPU_LOAD_INFO,
+                                         ctypes.byref(n), ctypes.byref(info), ctypes.byref(cnt)) or not info:
+                return 0, 0
+            ticks = ctypes.cast(info, ctypes.POINTER(ctypes.c_uint32 * cnt.value)).contents
+            idle = total = 0
+            for c in range(n.value):          # per core: user, system, idle, nice
+                user, system, idle_t, nice = ticks[c * 4:c * 4 + 4]
+                idle += idle_t
+                total += user + system + idle_t + nice
+            _mach.vm_deallocate(_mach.mach_task_self_.value,
+                                ctypes.cast(info, ctypes.c_void_p).value, cnt.value * 4)
+            return idle, total
+
+        def sample(self) -> float:
+            idle, total = self._times()
+            di, dt = idle - self._last[0], total - self._last[1]
+            self._last = (idle, total)
+            return round(100.0 * max(0.0, 1 - di / dt), 1) if dt > 0 else 0.0
+
+    class MemoryCounters:
+        """RAM by page list, in bytes, from the mach host statistics.
+
+        Mapped onto the lists the view knows: free (the free list, speculative
+        pages included), the inactive cache as standby, wired memory as
+        nonpaged kernel memory. The compressor isn't in any list: the four
+        lists plus it are the whole RAM. For the in-use bar, the file-backed
+        pages are the system cache — the active ones, that is: the inactive
+        list mostly holds file cache too, and it's already shown as standby,
+        so what's left for the bar is the file total minus it (never below
+        zero; what remains of the active pages then counts as apps). macOS
+        reports no page-list priorities or kernel pools, so those are zero.
+        """
+
+        def __init__(self) -> None:
+            if not _vm_stats64():
+                raise OSError("This version of macOS doesn't report the memory statistics.")
+
+        def sample(self) -> dict[str, int]:
+            st = _vm_stats64()
+            if not st:
+                raise OSError("Couldn't read the memory statistics.")
+            return {"free": st["free"] * PAGE,
+                    "modified": 0,
+                    "core": 0, "normal": st["inactive"] * PAGE, "reserve": 0,
+                    "paged": 0, "pagedAll": 0,
+                    "nonpaged": st["wired"] * PAGE,
+                    "drivers": 0, "code": 0,
+                    "cache": max(0, st["file"] - st["inactive"]) * PAGE}
+
+    class CompressionStore:
+        """RAM holding compressed pages: the compressor's own occupancy."""
+
+        EVERY = 2.0
+
+        def __init__(self) -> None:
+            self.value = 0
+            self._next = 0.0
+
+        def sample(self, now: float) -> int:
+            if now >= self._next:
+                self._next = now + self.EVERY
+                st = _vm_stats64()
+                self.value = st["compressed"] * PAGE if st else 0
+            return self.value
+
+    _libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    _libproc.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    _libproc.proc_pid_rusage.restype = ctypes.c_int
+    RUSAGE_INFO_V2 = 2   # its buffer: wired@56, resident@64, phys_footprint@72 (sys/resource.h)
+
+    def _process_pids() -> list[int]:
+        """Every running process id (macOS), from kern.proc.all."""
+        raw = netwatch.sysctl_raw("kern.proc.all")
+        n = len(raw) // netwatch.KINFO_PROC
+        return [struct.unpack_from("<i", raw, i * netwatch.KINFO_PROC + netwatch.KIP_PID)[0]
+                for i in range(n)]
+
+    class Programs:
+        """RAM each program uses, with its processes added up by name.
+
+        The size is the physical footprint: private pages in RAM, in the
+        compressor and in swap, as in Activity Monitor's Memory column, so the
+        sizes add up. Unprivileged runs only see the user's own processes
+        (elevated, as live capture runs, sees them all).
+        """
+        EVERY = 1.0
+
+        def __init__(self) -> None:
+            self._next = 0.0
+            self.value = None
+
+        def sample(self, now: float) -> dict | None:
+            """{"top": [[name, footprint, resident, footprint, processes]] for
+            the TOP_PROGRAMS biggest, "other": [footprint, processes, programs]
+            for the rest, "total": footprint of them all}."""
+            if now < self._next:
+                return self.value
+            self._next = now + self.EVERY
+            progs: dict[str, list[int]] = {}
+            buf = ctypes.create_string_buffer(256)
+            for pid in _process_pids():
+                if _libproc.proc_pid_rusage(pid, RUSAGE_INFO_V2, buf):
+                    continue   # another user's process, or gone: skip
+                wired, resident, foot = struct.unpack_from("<QQQ", buf.raw, 56)
+                if not foot:
+                    continue
+                name = netwatch.process_name(pid) or f"PID {pid}"
+                g = progs.setdefault(name, [0, 0, 0, 0])
+                g[0] += foot
+                g[1] += resident
+                g[2] += foot
+                g[3] += 1
+            rows = sorted(progs.items(), key=lambda kv: kv[1][0], reverse=True)
+            rest = rows[TOP_PROGRAMS:]
+            self.value = {"top": [[n, *v] for n, v in rows[:TOP_PROGRAMS]],
+                          "other": [sum(v[0] for _, v in rest), sum(v[3] for _, v in rest), len(rest)],
+                          "total": sum(v[0] for _, v in rows)}
+            return self.value
+
+    def gpu_adapters() -> list[dict]:
+        """The GPU: one adapter, unified memory (no dedicated VRAM)."""
+        return [{"name": _chip_name(), "luid": None, "vram": 0, "shared": 0}]
+
+    class _IOReport:
+        """A live subscription to one IOReport group, sampled as deltas.
+
+        macOS's IOReport works on dictionaries: the channel list is a
+        {"IOReportChannels": [...]} dict, and it must be mutable — the
+        subscription replaces it with the channels it supports, and each
+        sample is the same shape. Sample A → B deltas come from
+        IOReportCreateSamplesDelta. (Checked on macOS 27, where the older
+        CFSet-based flow and IOReportMergeSamples no longer exist.)
+        """
+
+        def __init__(self, group: str) -> None:
+            cont = _iop_channels(_cf_str(None, group.encode(), _UTF8), None, 0)
+            if not cont:
+                raise OSError(f"IOReport has no {group!r} channels.")
+            chan = _cf_dict_copy(None, _cf_dict_count(cont), cont)
+            _cf_release(cont)
+            self._subscribed = ctypes.c_void_p()
+            self._sub = _iop_subscribe(None, chan, ctypes.byref(self._subscribed), 0, None)
+            if not self._sub or not self._subscribed.value:
+                raise OSError("Couldn't subscribe to the IOReport channels.")
+            self._prev = None
+
+        def delta(self) -> list[tuple[str, str, str, list[tuple[str, int]], int | None]]:
+            """[(group, channel, unit, [(state, value)], simple)] since the last call.
+
+            State channels fill the (state, value) pairs; simple channels (no
+            states, such as the Energy Model's per-device energies) carry
+            their one value in the last slot. The first call only sets the
+            baseline and returns []."""
+            new = _iop_sample(self._sub, self._subscribed, None)
+            if not new:
+                raise OSError("IOReport sampling failed.")
+            if self._prev is None:
+                self._prev = new
+                return []
+            d = _iop_delta(self._prev, new, None)
+            _cf_release(self._prev)
+            self._prev = new
+            out = []
+            if d:
+                items = _cf_dict_get(d, _cf_str(None, b"IOReportChannels", _UTF8))
+                if items:
+                    for i in range(_cf_array_count(items)):
+                        it = _cf_array_get(items, i)
+                        states = [(_cfstring(_iop_state_name(it, j)) or f"S{j}",
+                                   _iop_state_res(it, j))
+                                  for j in range(max(0, _iop_states(it)))]
+                        out.append((_cfstring(_iop_group(it)), _cfstring(_iop_channel(it)),
+                                    _cfstring(_iop_unit(it)), states,
+                                    None if states else _iop_simple(it, 0)))
+                _cf_release(d)
+            return out
+
+        def close(self) -> None:
+            """Let the subscription go: the GPU page's reader does, when its tab has been unwanted a while."""
+            if self._prev:
+                _cf_release(self._prev)
+                self._prev = None
+            if self._sub:
+                _cf_release(self._sub)
+                self._sub = None
+            if self._subscribed.value:
+                _cf_release(self._subscribed)
+                self._subscribed = ctypes.c_void_p()
+
+    class GpuMonitor:
+        """GPU utilization, memory and power.
+
+        Utilization: the Apple GPU reports how long it spent in each
+        performance state (GPUPH); the share not OFF/IDLE/DOWN is the busy
+        fraction, reported under Windows' "3D" label. The IOGPU node's
+        PerformanceStatistics adds the two real engines behind that number —
+        tiler (geometry) and renderer (fragments/compute) — the per-engine
+        resolution IOReport itself doesn't carry. Memory is unified, so the
+        VRAM fields stay zero and the view keeps hiding them; the wired
+        allocation backing the GPU and the pool it was carved from go out as
+        "wired"/"alloc" instead. Power: the Energy Model group's GPU0 channel
+        says how many millijoules went into the GPU since the previous sample.
+        """
+
+        def __init__(self, names) -> None:
+            self.names = names
+            self._name = _chip_name()
+            self._report = _IOReport("GPU Stats")
+            try:
+                self._energy = _IOReport("Energy Model")
+            except OSError:
+                self._energy = None
+            self._when = None
+
+        def sample(self) -> dict:
+            now = time.monotonic()
+            dt = now - self._when if self._when is not None else 0.0
+            self._when = now
+            busy = None
+            for group, channel, unit, states, simple in self._report.delta():
+                if channel != "GPUPH" or not states:
+                    continue
+                total = sum(v for _, v in states)
+                active = sum(v for k, v in states if k not in ("OFF", "IDLE", "DOWN"))
+                if total > 0:
+                    busy = 100.0 * active / total
+            power = None
+            if self._energy:
+                mj = nj = None
+                for group, channel, unit, states, simple in self._energy.delta():
+                    if states or simple is None:
+                        continue
+                    if channel == "GPU0" and unit == "mJ":
+                        mj = simple
+                    elif channel == "GPU Energy" and unit == "nJ":
+                        nj = simple
+                if nj is not None and dt > 0:   # the live counter on current macOS (GPU0/CPU Energy stay at 0 there)
+                    power = nj / dt / 1e9
+                elif mj is not None and dt > 0:
+                    power = mj / dt / 1000.0
+            engines = [["3D", round(busy, 1)]] if busy is not None else []
+            stats = _gpu_stats()
+            for key, label in (("tiler", "Tiler"), ("renderer", "Renderer")):
+                v = stats.get(key)
+                if v is not None:
+                    engines.append([label, round(min(100.0, max(0.0, v)), 1)])
+            return {"name": self._name, "vram": 0, "used": 0, "shared": 0,
+                    "engines": engines, "procs": [], "unowned": 0,
+                    "wired": stats.get("wired"), "alloc": stats.get("alloc"),
+                    "power": round(power, 1) if power is not None and power >= 0 else None}
+
+        def close(self) -> None:
+            """The IOReport subscriptions go; the IOGPU reads hold nothing."""
+            if self._report:
+                self._report.close()
+                self._report = None
+            if self._energy:
+                self._energy.close()
+                self._energy = None
+
+    def memory_modules() -> dict | None:
+        """The memory as the platform describes it.
+
+        Apple silicon has no slots or SMBIOS tables: system_profiler's memory
+        data is one entry with the maker, type and total size, reported as a
+        single module so the view has something to show.
+        """
+        for attempt in range(2):
+            try:
+                out = subprocess.run(["/usr/sbin/system_profiler", "SPMemoryDataType", "-json"],
+                                     capture_output=True, timeout=30)
+                data = json.loads(out.stdout or b"{}")
+            except Exception:  # noqa: BLE001 - empty is retried below, then the section hides
+                data = {}
+            if data.get("SPMemoryDataType"):
+                break
+            time.sleep(1.0)   # system_profiler sometimes comes up empty; try again
+        mods = []
+        for entry in data.get("SPMemoryDataType", []):
+            m = re.search(r"([\d.]+)\s*(TB|GB|MB)", str(entry.get("SPMemoryDataType", "")))
+            if not m:
+                continue
+            size = float(m.group(1)) * {"TB": 1 << 40, "GB": GB, "MB": 1 << 20}[m.group(2)]
+            maker = str(entry.get("dimm_manufacturer", "")).strip()
+            mods.append({"locator": "Unified memory", "bank": "", "channel": "", "socket": "",
+                         "size": int(size), "ecc": False, "type": str(entry.get("dimm_type", "")).strip(),
+                         "form": "", "speed": 0, "configured": 0, "brand": maker, "maker": maker,
+                         "part": str(entry.get("dimm_part_number", "")).strip(), "rank": 0,
+                         "volts": 0, "width": 0, "ranges": []})
+        if not mods:
+            return None
+        return {"slots": len(mods), "max": None, "ecc": False, "mapping": "unknown",
+                "arrays": [], "modules": mods}
+
+
+# ---------------------------------------------------------------------------
 # Live and simulated sources
 # ---------------------------------------------------------------------------
 
@@ -1043,14 +1543,16 @@ class LiveSystem:
             self.dimms = memory_modules()
         except Exception:  # noqa: BLE001 - odd firmware tables just mean no module view
             self.dimms = None
-        self.phys = physical_ranges()
+        self.phys = None if IS_MAC else physical_ranges()   # RAM ranges: a Windows registry report
         self.cpu = CpuMonitor()
 
     def set_address(self, address: int | None) -> None:
         self.address = address
 
     def _ensure(self, now: float) -> None:
-        if self.address_map and self.ram is None and now >= self._ram_retry:
+        if self.address_map and not IS_MAC and self.ram is None and now >= self._ram_retry:
+            # The page-database map is Windows-only; on macOS the lists from
+            # MemoryCounters stand in for it.
             try:
                 self.ram, self.ram_err = RamMap(), None
                 self.ram.set_parts(self.parts)
@@ -1327,7 +1829,8 @@ class DemoSystem:
                     "procs": [["game", int(game)], ["chrome", int(self.vram_used * 0.07)],
                               ["dwm", int(self.vram_used * 0.05)], ["msedgewebview2", int(self.vram_used * 0.03)],
                               ["explorer", int(self.vram_used * 0.02)]],
-                    "unowned": int(self.vram_used * 0.13)},
+                    "unowned": int(self.vram_used * 0.13),
+                    "power": round(5 + g3d * 0.32 + max(0.0, rng.gauss(0, 2)), 1)},
             "gpuErr": None,
         }
 
@@ -1399,6 +1902,7 @@ class SystemMonitor:
                     msg = {"err": f"{type(exc).__name__}: {exc}"}
                 msg["t"] = round(now, 3)
                 msg["iv"] = iv
+                msg["os"] = "macos" if IS_MAC and self.mode != "demo" else "windows"
                 self.hub.publish(json.dumps(msg, separators=(",", ":")), "sys")
             # Absolute deadlines keep the rate steady; after a stall, start afresh.
             deadline = max(deadline + iv / 1000, time.monotonic())

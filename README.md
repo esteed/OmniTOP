@@ -1,8 +1,8 @@
 # OmniTOP
 
-A dashboard of what a Windows PC, and any number of other Windows, Linux and macOS machines,
-are doing: CPU, memory, network, disks and graphics card, live, plus a map of this
-PC's network traffic port by port.
+A dashboard of what a Windows PC or a Mac, and any number of other Windows, Linux
+and macOS machines, are doing: CPU, memory, network, disks and graphics card, live,
+plus a map of this machine's network traffic port by port.
 
 - **Local** shows this PC: [Overview, CPU, Disk, Network](#overview-cpu-disk-and-network),
   [Memory](#memory), [GPU](#gpu) and [Ports](#ports).
@@ -13,19 +13,19 @@ The app starts with its logo growing to full size as it spins in. Then the name,
 outlined letters, shoots in from far away out of the middle of the logo, trails streaming
 behind it, and comes to rest under it; a quarter of a second later the page shows, about
 two seconds in all (a click or a key
-skips it; with Windows' animation effects turned off, they just fade in). In the desktop
-app it plays first thing, before Windows asks for administrator rights, and what's
+skips it; with animation effects turned off, they just fade in). In the desktop
+app it plays first thing, before the administrator prompt, and what's
 happening (waiting for permission, starting capture) shows under it. Then it opens on
 this PC's overview. **Esc**, or the logo, goes back there from any page of this PC or of
 a remote machine. The version is at the top right, and in the exe's file properties
-(Details).
+(Details) on Windows.
 
 Closing the desktop app switches it off like an old TV: the picture collapses into a
 bright line across the middle, the line shrinks to a point in half a second, and the
 point flares and is gone.
 
-Beside it, three buttons pick the colors: **Auto** (light or dark, as Windows is set, and
-changing when Windows does), **Light** or **Dark**. The pick is kept for next time, and in
+Beside it, three buttons pick the colors: **Auto** (light or dark, as the OS is set, and
+changing when it does), **Light** or **Dark**. The pick is kept for next time, and in
 the desktop app the title bar matches it.
 
 Everything comes from the machines themselves: memory size, memory modules and slots,
@@ -53,7 +53,8 @@ not assumed.
   remote machine's GPU and port figures come while its Overview, GPU or Ports tab shows;
   where its agent can't send them (a Mac's, or an older agent's), the panel says why.
 - **CPU**: a small graph per thread, or one of their average (C).
-- **Disk**: a panel per drive letter on Windows, and per whole disk on Linux.
+- **Disk**: a panel per drive letter on Windows, and per whole disk on Linux and
+  macOS.
   - **Two graphs**, one above the other, each with a scale of its own: read and write
     throughput, then read and write IOPS; reads solid, writes dashed, each line with a line
     to its label. The lines show each sample, and the number by a label is where its line
@@ -69,7 +70,8 @@ not assumed.
     I/O over every disk together (`/proc/<pid>/io`, which the omnitop-agent-ports service
     reads), and counts no operations, so IOPS there are the disk's shared out by each
     process's bytes, and say so. A process that starts and ends between two readings (once
-    a second) isn't seen on Linux.
+    a second) isn't seen on Linux. On Macs, the one-file agent counts each process's from
+    its resource usage; the agent this port installs doesn't split it by process.
   - **Pointing at a graph** marks the moment with a dot on each line, and the tip has what
     the lines show there: the sample under the pointer.
   - **The bars**: the I/O size and queue depth, then two stacked bars, latency (reads and
@@ -83,7 +85,8 @@ not assumed.
     shared out between them by how long each took.
   - On Windows, letters that Windows keeps no figures for, such as network drives and
     cloud storage, are named at the bottom. On Linux, partitions, LVM, RAID, loop devices
-    and optical drives aren't shown: the disks under them are.
+    and optical drives aren't shown: the disks under them are. On macOS, each physical
+    disk is one panel, and a container's volumes count as part of it.
 - **Network**: a graph per adapter. Green is received (↓) and coral is sent (↑), in bits
   per second. The axis runs to the link's speed, or fits the traffic for adapters whose
   link speed means nothing, such as VPNs.
@@ -98,7 +101,9 @@ not assumed.
     round trips are counted under the bars. Only adapters with a default gateway (IPv4),
     the way to the internet, are measured; the gateway is named by the adapter's name. Point
     at the bars for the details. Agents from 2.2 time only their gateway: one part, named
-    so.
+    so. The Windows and Linux agents time sites, and so does the one-file agent on a Mac;
+    the Mac agent this port installs doesn't measure latency yet, so its graphs have no
+    latency and jitter bars.
   - Network cards are shown while they have a link.
   - Virtual adapters, such as a VPN's, are added once they carry real traffic: about 64
     kb/s for a second or more.
@@ -119,7 +124,7 @@ of the chosen time span, so individual samples stay distinguishable.
 | Up / Down | Faster / slower sampling: 20, 10, 4, 2, 1 per second |
 | Left / Right | Shorter / longer time span |
 | C | On CPU: a graph per thread ↔ their average |
-| M | On this PC's CPU: CPU time ↔ Processor utility (matches Task Manager) |
+| M | On this PC's CPU: CPU time ↔ Processor utility (matches Task Manager; Windows only) |
 | A | Show / hide the 3-second average line |
 | T | Always on top (desktop app) |
 
@@ -195,41 +200,61 @@ Each machine runs an agent that streams its numbers:
   installs it again each time TrueNAS starts. OmniTOP's **Install** and **Update agent**
   work there too: an agent already on a pool is updated in place, and otherwise the result
   says how to move it to one. `--uninstall` removes the script, and leaves the file on the pool.
-- **Macs**: the same file, [omnitop-agent.py](linux/omnitop-agent.py), with the Python that
-  Apple's Command Line Tools bring (if `python3 --version` offers to install them, let it).
-  Copy it to the Mac (Remote Login, in System Settings, General, Sharing, lets you use
-  `scp` and `ssh`) and run `sudo python3 omnitop-agent.py --install`. It:
-  - copies itself to `/usr/local/lib/omnitop-agent`
-  - adds a launchd daemon, **org.omnitop.agent**, that runs as `nobody`, an account with
-    no rights of its own
-  - adds a second one, **org.omnitop.agent-ports**, as root, for which processes do disk
-    I/O
-  - lets Python take connections, if the Mac's firewall is on
+- **Macs**: two agents, either of which works. Only one can hold the port, so if one is
+  installed, remove it before installing the other (`python3 desktop.py
+  --uninstall-agent`, or `sudo python3 omnitop-agent.py --uninstall`).
+  - **The agent this port ships**, which can watch the Mac's ports (the Ports page): it's
+    part of the app folder. Copy that folder, with `desktop.py` in it, to the Mac and run
+    `python3 desktop.py --install-agent` there. macOS asks for an administrator password,
+    then it:
+    - copies the agent's files to `/Library/Application Support/OmniTOP agent`
+    - adds a LaunchDaemon, **com.omnitop.agent**, that starts with the system and runs as
+      root — root is what lets it watch ports (see below)
+    - asks the application firewall to let the agent's Python in
 
-  `--uninstall` removes all of it. On a Mac it reads what it shows from macOS itself:
-  each CPU's ticks from Mach, memory from its VM statistics (named as Activity Monitor
-  names them), adapters' 64-bit counters from sysctl, disks' figures from IOKit (which
-  counts no busy time, so busy time and queue depth there come from the time operations
-  took), and processes' disk I/O from their resource usage. A Mac's ports aren't shown
-  yet. Its log is `/var/log/omnitop-agent.log`.
+    `python3 desktop.py --uninstall-agent` removes all of it. `python3 agent.py` runs the
+    agent without installing anything; as yourself it can't watch ports, and the Ports
+    page says so. `sudo python3 agent.py` can. It reads what it shows from macOS itself:
+    each CPU's ticks from Mach, memory from its VM statistics (named as Activity Monitor
+    names them), adapters' 64-bit counters from sysctl, disks' figures from IOKit (which
+    counts no busy time, so busy time and queue depth there come from the time operations
+    took), and programs' physical footprints. It doesn't time sites or split disk I/O by
+    process yet. Its log is `~/Library/Application Support/PortTrafficViz/agent.log`,
+    or installed, `/Library/Logs/omnitop-agent.log`.
+  - **The one-file agent**, [omnitop-agent.py](linux/omnitop-agent.py), the same file as
+    for Linux, with the Python that Apple's Command Line Tools bring (if `python3
+    --version` offers to install them, let it). Copy it to the Mac (Remote Login, in
+    System Settings, General, Sharing, lets you use `scp` and `ssh`) and run `sudo
+    python3 omnitop-agent.py --install`. It:
+    - copies itself to `/usr/local/lib/omnitop-agent`
+    - adds a launchd daemon, **org.omnitop.agent**, that runs as `nobody`, an account with
+      no rights of its own
+    - adds a second one, **org.omnitop.agent-ports**, as root, for which processes do disk
+      I/O
+    - lets Python take connections, if the Mac's firewall is on
 
-**OmniTOP can install it on Linux and Macs itself.** In the form, give an account there
-that can use sudo (or root) and its password, and choose **Install**. OmniTOP signs in with
-Windows' own OpenSSH client (`ssh.exe`, part of Windows 10 and 11; if it's missing, add
-OpenSSH Client in Settings, System, Optional features), copies the agent over, runs its
-`--install --replace` with sudo, removes the copy and then tests the connection. It's the
-same for upgrading an agent: a machine whose agent is older than this OmniTOP's has an
-**Update agent** button on its card, which opens the form there (on Windows PCs, at the
-steps to run there). The password is only used to sign in and for sudo, and isn't
-saved anywhere; an SSH key that `ssh` already uses works as well, and then the password is
-only for sudo (none if sudo doesn't ask for one). The first time, the machine's SSH host key
-is trusted and kept in `%LOCALAPPDATA%\PortTrafficViz\known_hosts`, and checked against
-your own `.ssh\known_hosts` too; if it changes later, it says so and doesn't sign in. It can't
-answer one-time codes, and sudo has to work without a terminal; otherwise, use the steps
-in the form.
+    `--uninstall` removes all of it. A Mac's ports aren't shown yet with this agent. Its
+    log is `/var/log/omnitop-agent.log`.
 
-`--agent-port 7821` (Windows) or `--port 7821` (Linux) uses another port, and `--listen
-192.168.1.20` one address only.
+**OmniTOP can install the one-file agent itself, on Linux and Macs.** In the form, give an
+account there that can use sudo (or root) and its password, and choose **Install**.
+OmniTOP signs in with the OpenSSH client: `ssh.exe`, part of Windows 10 and 11 (if it's
+missing, add OpenSSH Client in Settings, System, Optional features), or `ssh` on the PATH
+on macOS and Linux. It copies the agent over, runs its `--install --replace` with sudo,
+removes the copy and then tests the connection. It's the same for upgrading an agent: a
+machine whose agent is older than this OmniTOP's has an **Update agent** button on its
+card, which opens the form there (on Windows PCs, at the steps to run there). The password
+is only used to sign in and for sudo, and isn't saved anywhere; an SSH key that `ssh`
+already uses works as well, and then the password is only for sudo (none if sudo doesn't
+ask for one). The first time, the machine's SSH host key is trusted and kept in the app
+data folder, `%LOCALAPPDATA%\PortTrafficViz\known_hosts` on Windows and
+`~/Library/Application Support/PortTrafficViz/known_hosts` on macOS, and checked against
+your own `.ssh/known_hosts` too; if it changes later, it says so and doesn't sign in. It
+can't answer one-time codes, and sudo has to work without a terminal; otherwise, use the
+steps in the form.
+
+`--agent-port 7821` (the Windows and Mac agents) or `--port 7821` (the one-file agent, on
+Linux and macOS) uses another port, and `--listen 192.168.1.20` one address only.
 
 **Upgrading an agent** is the same command again; it keeps its port. It's all or nothing:
 if the new version doesn't answer, the one that was there runs again. On Linux it's also
@@ -238,7 +263,8 @@ tried out first, before anything changes.
 **Agents seldom need upgrading.** Since version 2.1 they don't decide what's worth showing:
 besides the usual samples they send whatever raw figures OmniTOP asks for, and OmniTOP makes
 sense of them. On Linux that's files of figures under `/proc` and `/sys`, filesystem sizes
-and `nvidia-smi`'s columns; on Windows performance counters, drives' totals and sizes. Only
+and `nvidia-smi`'s columns; on Windows performance counters, drives' totals and sizes; on
+macOS drives' totals and sizes through IOKit. Only
 figures: serial numbers, hardware addresses, command lines and people's files aren't among
 them, whoever asks. The same goes for ports: the agents send traffic per port and the
 packets that may be probes, and which of those make a port scan is decided in OmniTOP. So
@@ -278,17 +304,28 @@ What it takes on each system:
   them, have no `inet_diag`: then the sockets come from `/proc/net`, and TCP traffic from
   the packet headers too. Whatever keeps it from watching, and if it isn't running, the
   Ports page says why; the rest of the agent works as before.
+- **macOS**: watching ports takes root: a BPF device on each adapter to read packet
+  headers. The agent this port installs runs as root, so its Ports page works; run by
+  hand, it needs `sudo`. While some viewer wants ports or probes it captures everything —
+  BPF has no cheaper mode — on every adapter at once, and sends traffic per port and the
+  packets that may be probes, with replies to its own connections and UDP it sent,
+  broadcasts, multicast, loopback and traceroutes left out (`netwatch.ProbeFilter`, the
+  same filter the other agents use). OmniTOP decides which of those are scans. If it can't
+  open a BPF device, the rest of the agent works as before, and the Ports page says why.
 
 Latency takes ICMP echo (ping). The Windows agent uses Windows' own ping functions, which
 need no rights. The Linux agent uses a ping socket, which needs none either where
 `net.ipv4.ping_group_range` allows it, as systemd's default does; where it doesn't, the
 omnitop-agent-ports service, which may send ICMP, does the pinging for it, and without
-that, TCP handshakes, which need no rights, time it. OmniTOP tells the agents which sites
+that, TCP handshakes, which need no rights, time it. The one-file agent on a Mac times
+the same way: a ping socket where allowed, its ports daemon where not, TCP handshakes as
+a last resort. OmniTOP tells the agents which sites
 to time, so the list can change without replacing them; they time only addresses on the
 internet (and their gateways), never anything on their own networks.
 
 Which processes do disk I/O takes, on Windows, an ETW session of the agent's own, as
-ports do; on Linux, the omnitop-agent-ports service.
+ports do; on Linux, the omnitop-agent-ports service; on a Mac, the one-file agent's ports
+daemon, from each process's resource usage.
 
 The agents only read and run no commands. The connection isn't encrypted or authenticated:
 anyone who can reach the port can read the machine's CPU, memory, network and disk activity,
@@ -299,9 +336,11 @@ The app connects to the agents only while its window is open. The machine you're
 looking at sends at the chosen rate. The others send up to 4 samples a second, or fewer
 the more of them there are. Shown as numbers, they send no memory either.
 
-The machines are kept in `%LOCALAPPDATA%\PortTrafficViz\settings.json`, which the app
-writes, with whether to look for agents and the ones found that aren't to be offered. The
-first time, it takes over the machines in CPU Graph's `settings.ini`.
+The machines are kept in a `settings.json` the app writes, with whether to look for
+agents and the ones found that aren't to be offered:
+`%LOCALAPPDATA%\PortTrafficViz\settings.json` on Windows,
+`~/Library/Application Support/PortTrafficViz/settings.json` on macOS. The first
+time on Windows, it takes over the machines in CPU Graph's `settings.ini`.
 
 ## Ports
 
@@ -309,14 +348,17 @@ first time, it takes over the machines in CPU Graph's `settings.ini`.
 shown; each machine remembers its choice. While the adapter chosen isn't connected, it's
 all of them, and that one again once it's back. Traffic belongs to the adapter whose
 address is this end of it. Port scans are watched on every adapter, whatever's chosen.
-Agents before 2.3 send every adapter's together.
+Agents before 2.3 send every adapter's together, and so does the Mac agent this port
+installs: its picker is greyed, and the page says its agent shows every adapter's traffic
+together.
 
 - Ports 1–1024 are a 32 × 32 block of 5 px bars in front.
 - Ports 1025–65535 are a 256 × 252 field of 2 px bars behind it, 256 ports per row.
-  The darker band is the ephemeral range: the short-lived local ports Windows
-  assigns to outgoing connections. It's read from Windows when the app starts
-  (49152–65535 by default; `netsh int ipv4 show dynamicport tcp` shows it). A
-  remote machine's agent says its own (on Linux, 32768–60999 by default).
+  The darker band is the ephemeral range: the short-lived local ports the system
+  assigns to outgoing connections. It's read from the system when the app starts
+  (49152–65535 by default on Windows and macOS; `netsh int ipv4 show dynamicport tcp`
+  shows it on Windows, `sysctl net.inet.ip.portrange` on macOS). A remote machine's
+  agent says its own (on Linux, 32768–60999 by default).
 - Bar height shows traffic on a log scale, from 100 b/s up to the scale you pick.
   On the big field, color runs from blue for light traffic through violet to red
   for heavy traffic. Ports 1–1024 run from amber to red instead.
@@ -484,6 +526,11 @@ Agents before 2.3 send every adapter's together.
   and free, with swap in place of committed memory. They show programs, but not modules
   or addresses, which only root can read. Graphics cards are NVIDIA's (from `nvidia-smi`)
   and AMD's.
+- Remote Macs show the kinds macOS has: programs' memory (Activity Monitor's
+  footprint), compressed, file cache, paged and nonpaged kernel memory and drivers,
+  with the swap files as the page file on the committed chart. They show programs,
+  but the modules are one stick of unified memory, and there's no address map, which
+  macOS doesn't expose.
 
 ## GPU
 
@@ -497,9 +544,12 @@ other pages, with 3-second averages by their names (point at a graph for the fig
 at that moment):
 
 - **Engines**: each kind of engine's utilization: 3D, compute, copy, video decode and
-  encode, video processing. With many lines, the busiest ones' numbers show.
+  encode, video processing; on an Apple silicon Mac, its 3D, tiler and renderer. With
+  many lines, the busiest ones' numbers show.
 - **Load**: the GPU's own measure of how busy it is, and its memory controller's.
-- **Memory**: dedicated memory in use, against the card's size, and shared memory.
+- **Memory**: dedicated memory in use, against the card's size, and shared memory; on
+  an Apple silicon Mac instead, the memory wired for the GPU and the pool allocated
+  to it.
 - **Temperature**, with a dashed line where it starts holding itself back.
 - **Power** in watts against its limit, or as a share of the most it draws.
 - **Clocks**: graphics, SM and video; and the **memory clock**.
@@ -537,33 +587,50 @@ Where the figures come from:
   `/sys` (load, memory controller load, memory, temperatures, power and its cap, fan,
   clocks, voltage, PCIe link); Intel's from theirs (clocks). At most twice a second,
   as the agent starts `nvidia-smi` each time. Agents from 2.1 on can do this.
-- **Macs** aren't read yet.
+- **This Mac** (Apple silicon): IOReport — the share of time the GPU spends busy,
+  under its engines' names (3D, tiler, renderer), and its power draw — and the IOGPU
+  driver's own statistics: the memory wired for the GPU and the pool allocated to it.
+  No administrator rights are needed. It's read once a second while the GPU tab shows,
+  and not at all otherwise.
+- **Remote Macs**: their agents don't send GPU figures yet.
 
 ## Run it
 
-Download `omniTop.exe` from the
+On Windows, download `omniTop.exe` from the
 [latest release](https://github.com/esteed/OmniTOP/releases/latest), or
-build it yourself (see below).
+build it yourself (see below). On macOS, run it from source or build the app
+bundle (see below).
 
 | | |
 |---|---|
-| `omniTop.exe` | The desktop app. The intro plays, Windows asks for administrator rights, then the view opens in its own window. Close the window to stop. |
+| `omniTop.exe` | The desktop app on Windows. The intro plays, Windows asks for administrator rights, then the view opens in its own window. Close the window to stop. |
 | `omniTop.exe --demo` | Simulated machines and traffic, with a port scan now and then, no administrator rights needed. |
-| `start.cmd`, `start-demo.cmd` | The same view in your browser instead, run from source (needs Python). |
+| `start.cmd`, `start-demo.cmd` | The same view in your browser on Windows instead, run from source (needs Python). |
+| `dist/OmniTOP.app`, or `python3 desktop.py` | The desktop app on macOS (needs pywebview). macOS asks for administrator rights, then the view opens in its own window. Close the window to stop. |
+| `python3 server.py --demo` | Simulated machines and traffic on macOS, no rights needed. |
+| `python3 server.py` | The same view in your browser on macOS, run from source. It asks for administrator rights, then opens the browser. |
 
 The exe needs nothing installed. It uses the Edge WebView2 runtime that comes with Windows 11.
+The macOS app uses the system Python and pywebview (`pip3 install pywebview`).
 
 If you decline the administrator prompt, the window offers **Try again** or
 **Show simulated traffic**.
 
-## Build the exe
+## Build it
 
-Run `build.cmd`. It needs 64-bit Python 3.10 or later and, the first time, an
+On Windows, run `build.cmd`. It needs 64-bit Python 3.10 or later and, the first time, an
 internet connection: it sets up pywebview, PyInstaller and Pillow in
 `%LOCALAPPDATA%\PortTrafficViz\build` (outside Google Drive) and writes
 `dist\omniTop.exe`. Rebuild after editing anything in `web\`, `linux\` or a `.py`.
 
-The version is `VERSION` in `server.py`; raise it for each release. The build
+On macOS, run `bash build_app.sh`. It assembles `dist/OmniTOP.app`: a minimal bundle
+that runs the app from its Resources folder with the system Python. It carries the
+agent's files, so `--install-agent` works from the bundle too, and
+`linux/omnitop-agent.py`, so saving that file from the Remote form works as well.
+`python3 tests/mac_smoke.py` tries the one-file agent on this Mac, as OmniTOP would,
+and says what came back.
+
+The version is `VERSION` in `server.py`; raise it for each release. The Windows build
 stamps it into the exe's file properties. It also draws the icon: a ring split like
 the memory bar around a performance graph, each size from 16 to 256 px drawn
 separately.
@@ -573,18 +640,23 @@ separately.
 `server.py` starts a real-time ETW session on the `Microsoft-Windows-Kernel-Network`
 provider, which reports every TCP and UDP send and receive with its byte count,
 local port, remote port and process ID. It adds those up per port and pushes a
-summary to the view at the chosen sample rate over Server-Sent Events.
+summary to the view at the chosen sample rate over Server-Sent Events. On macOS,
+`pcapcap.py` opens a BPF device on each adapter instead and reads packet headers
+directly, adding them up per port the same way.
 
 The app's own traffic is mostly that stream, from the capture process to the
 window over 127.0.0.1. Capture counts as its own any traffic on loopback
 connections to its own web server port, plus anything sent by its own processes:
-the capture process, the window and the window's browser engine (WebView2). In
+the capture process, the window and the window's browser engine (WebView2 on
+Windows, WKWebView on macOS). In
 demo mode nothing is captured, so the server counts the bytes it sends instead.
 
 `desktop.py` is the app. Its window runs with your normal rights. Capture runs in
-a second, elevated copy of the exe that has no window and quits when the window
-closes. If you start the exe as administrator, capture runs in the window's own
-process instead.
+a second, elevated copy of the app that has no window and quits when the window
+closes. If you start the app as administrator (or root), capture runs in the
+window's own process instead. On macOS the helper is started through osascript's
+administrator prompt, and runs from the app data folder, because elevated
+processes can't always see the user's Documents folder.
 
 Each connection has two ports. A browser fetching a web page uses a dynamic local
 port (say 52814) and remote port 443. The **Both ends** filter counts those bytes
@@ -604,7 +676,7 @@ at both ports, **Local** only at 52814, and **Remote** only at 443.
   port nothing listens on that Windows Firewall discarded. It also counts
   accepted connections (Kernel-Network's accept events) for the ports that
   answer.
-- **What isn't a probe**: much of what Windows drops isn't aimed at finding ports,
+- **What isn't a probe**: much of what the system drops isn't aimed at finding ports,
   and is left out.
   - Anything to or from an address that isn't one machine's: broadcast, including
     the subnet's, multicast and loopback, and this PC's own addresses. A scan of this
@@ -665,45 +737,64 @@ the result on the same stream. `gpumon.py` reads the GPU tab's figures (see GPU 
   gives them; they stay on this PC like everything else here.
 - **CPU**: from `GetSystemTimes`.
 - **Committed memory**: total, limit and peak come from `GetPerformanceInfo`.
+- **On macOS** the same fields come from the mach host statistics (the page lists),
+  `proc_pid_rusage` (each program's physical footprint, Activity Monitor's Memory
+  column) and `vm.swapusage` (committed memory and the swap files). Programs' names
+  come from the process table; unprivileged,
+  only your own processes' memory can be read, so the app's live capture runs as
+  root. There is no page-database map, and Apple silicon's memory is unified, so
+  the address map and the GPU memory bar don't apply; the one memory module is read
+  from `system_profiler`.
 
 `perfmon.py` started as [CPU Graph](https://github.com/esteed/CpuGraph)'s sampler, ported
 to Python. It reads everything for this PC each tick, on its own clock, at the rate
 chosen on its pages.
-- **CPU threads**: all of them come from one `NtQuerySystemInformation` call.
-- **Network**: each adapter's counters and link speed come from one `GetIfEntry2` call.
+- **CPU threads**: on Windows, all of them come from one `NtQuerySystemInformation` call;
+  on macOS, from the mach `host_statistics64` call.
+- **Network**: on Windows, each adapter's counters and link speed come from one
+  `GetIfEntry2` call; on macOS, from the `NET_RT_IFLIST2` sysctl table.
   `NetTracker` picks the ones to show, for this PC and for remote machines alike.
-- **Disks**: each drive letter's running totals, from `IOCTL_DISK_PERFORMANCE`, which the
-  `LogicalDisk` performance counters are made from. `DiskRates` works out everything from
-  running totals, for this PC, for remote Windows PCs (the same call) and for remote Linux
-  machines (`/proc/diskstats`).
+- **Disks**: on Windows, each drive letter's running totals, from
+  `IOCTL_DISK_PERFORMANCE`, which the `LogicalDisk` performance counters are made from;
+  on macOS, the whole disk's from its driver in the IOKit registry.
+  `DiskRates` works out everything from
+  running totals, for this PC, for remote Windows PCs (the same call), for remote Linux
+  machines (`/proc/diskstats`) and for remote Macs (the same IOKit totals).
 
 Each remote machine has its own thread, which connects to its agent, reads samples
 and reconnects every 5 s after a failure. Agent timestamps are mapped onto the app's
 clock using the fastest network trip seen so far, so all rows line up.
 
-`agent.py` is the Windows agent and `linux/omnitop-agent.py` the Linux one. They speak
-`cpugraph-agent`'s protocol (version 2), with additions that `agent.py` describes: every
-adapter and disk, memory, feeds of raw figures, ports (per adapter), latency, and processes' disk I/O. For a remote machine's scans,
-the agent leaves out what only it can tell isn't a probe (replies to connections it made,
-and to UDP it sent; `netwatch.ProbeFilter` on Windows), and the app runs a `ScanWatch` for
-each machine on what's left. The Windows agent uses the
-readers `perfmon.py` and `sysmon.py` use for this PC, and needs no rights of its own; the
+`agent.py` is the Windows and macOS agent, and `linux/omnitop-agent.py` the Linux one,
+which also runs on macOS (see Remote machines). They speak `cpugraph-agent`'s protocol
+(version 2), with additions that `agent.py` describes: every adapter and disk, memory,
+feeds of raw figures, and ports; the Windows agent adds latency and processes' disk
+I/O. For a remote machine's scans, the agent leaves out what only it can tell isn't a
+probe (replies to connections it made, and to UDP it sent; `netwatch.ProbeFilter` on
+Windows and macOS), and the app runs a `ScanWatch` for each machine on what's left. The
+Windows and macOS agents use the readers `perfmon.py` and `sysmon.py` use for this PC;
+the Windows one needs no rights of its own, the macOS one reads ports only as root. The
 Linux one reads `/proc` and `/sys`. Names in the protocol are single words, so `Realtek
 2.5GbE` travels as `Realtek_2.5GbE`, with a `label` line carrying the real name. Each of
 up to 16 viewers has its own readings and sample rate. With no one watching, they use no
-CPU. The Windows agent keeps a short log in
-`%LOCALAPPDATA%\PortTrafficViz\agent.log` (installed, under LOCAL SERVICE's profile:
-`C:\Windows\ServiceProfiles\LocalService`).
+CPU. The agent keeps a short log: `%LOCALAPPDATA%\PortTrafficViz\agent.log` on Windows
+(installed, under LOCAL SERVICE's profile:
+`C:\Windows\ServiceProfiles\LocalService`), `~/Library/Application
+Support/PortTrafficViz/agent.log` on macOS, and installed there,
+`/Library/Logs/omnitop-agent.log`.
 
-`latency.py` times round trips from adapters to the sites: the adapters with gateways come
-from `GetIpForwardTable2`, their addresses from `GetUnicastIpAddressTable`, and the round
-trips, timed with the performance counter, from `IcmpSendEcho2Ex`, or TCP handshakes. Its
-`Window` turns round trips, this PC's or an agent's (the `echo` lines), into each site's
-average and jitter, their averages, and losses, over the last 3 seconds. `discover.py`
-looks for agents on this PC's networks. `diskio.py` reads Kernel-Disk's events: the
-process each read and write was for, and from its disk and offset, its drive letter. Port
-traffic is counted per adapter by the local address of each packet (the capture's events
-on Windows, sockets and packet headers on Linux).
+`latency.py` times round trips from adapters to the sites: on Windows, the adapters with
+gateways come from `GetIpForwardTable2`, their addresses from
+`GetUnicastIpAddressTable`, and the round trips, timed with the performance counter,
+from `IcmpSendEcho2Ex`, or TCP handshakes; this port doesn't time sites on macOS yet.
+Its `Window` turns round trips, this PC's or an agent's (the `echo` lines), into each
+site's average and jitter, their averages, and losses, over the last 3 seconds — that
+half works for remote machines on every OS. `discover.py` looks for agents on this PC's
+networks, the same from a Mac as from Windows. `diskio.py` reads Kernel-Disk's events:
+the process each read and write was for, and from its disk and offset, its drive letter.
+Port traffic is counted per adapter by the local address of each packet (the capture's
+events on Windows, sockets and packet headers on Linux); the Mac's capture watches every
+adapter at once and says so.
 
 `settings.py` keeps the list of remote machines. The page is `web/`: `shell.js` has the
 tabs, `perf.js` the graphs, `disk.js` the disk panels, `views.js` the pages of one machine,
@@ -716,13 +807,18 @@ isn't its own address.
 ## Notes
 
 - OmniTOP was called Port traffic until version 1.5. It keeps that version's settings,
-  and still uses its folder, `%LOCALAPPDATA%\PortTrafficViz`.
-- For live capture, the program copies itself to `%LOCALAPPDATA%\PortTrafficViz`
+  and still uses its folder, `%LOCALAPPDATA%\PortTrafficViz` on Windows,
+  `~/Library/Application Support/PortTrafficViz` on macOS.
+- For live capture, the program copies itself to its app data folder
   and runs the elevated copy from there, because elevated processes can't always
-  see Google Drive or mapped network drive letters.
+  see Google Drive, mapped network drive letters, or the user's Documents folder.
+- On macOS, live capture needs administrator rights: the app relaunches itself as
+  root through osascript's prompt, and its output goes to `/tmp/omniTop-elevated.log`.
+  Reading packets for the Ports page needs root too (a BPF device).
 - The exe isn't code-signed. Some antivirus products are wary of PyInstaller
   executables in general; if yours quarantines it, add an exception or use
-  `start.cmd` instead.
+  `start.cmd` instead. The macOS app bundle is unsigned too: the first time it runs,
+  macOS may ask you to approve it.
 - This shows traffic to and from this machine's own sockets, not other devices
   on your network.
 - Under very heavy traffic (hundreds of thousands of packets a second), Python

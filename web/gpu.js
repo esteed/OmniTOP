@@ -10,9 +10,9 @@
 // scripts (they all share one global scope).
 // ---------------------------------------------------------------------------
 const GP = { head: 26, label: 20, chart: 104, gap: 16, colGap: 24, row: 18, listHead: 24 };
-const GP_ENGINES = ['3D', 'Compute', 'Copy', 'Video decode', 'Video encode', 'Video processing'];
+const GP_ENGINES = ['3D', 'Compute', 'Copy', 'Video decode', 'Video encode', 'Video processing', 'Tiler', 'Renderer'];
 // What each GPU's ring holds; "e:" ones are its engines' utilization, by type
-const GP_CH = ['util', 'memUtil', 'used', 'shared', 'temp', 'tempHot', 'memTemp', 'powerW', 'powerPct', 'clockGr',
+const GP_CH = ['util', 'memUtil', 'used', 'shared', 'wired', 'alloc', 'temp', 'tempHot', 'memTemp', 'powerW', 'powerPct', 'clockGr',
   'clockSm', 'clockVideo', 'clockMem', 'fanPct', 'fanRpm', 'pcieRx', 'pcieTx', 'pcieBw', 'memBw', 'voltage', 'enc', 'dec',
   ...GP_ENGINES.map(e => `e:${e}`)];
 const gpIx = Object.fromEntries(GP_CH.map((k, i) => [k, i]));
@@ -36,6 +36,7 @@ const GP_CHARTS = [
   { key: 'eng', title: 'Engines', unit: 'pct', lines: GP_ENGINES.map(e => [`e:${e}`, e]), top: () => 100 },
   { key: 'load', title: 'Load', unit: 'pct', lines: [['util', 'GPU'], ['memUtil', 'Memory controller']], top: () => 100 },
   { key: 'mem', title: 'Memory', unit: 'bytes', lines: [['used', 'Dedicated'], ['shared', 'Shared']], top: a => a.vram },
+  { key: 'gmem', title: 'GPU memory', unit: 'bytes', lines: [['wired', 'Wired'], ['alloc', 'Allocated']] },   // a Mac's unified memory
   { key: 'temp', title: 'Temperature', unit: 'c', lines: [['temp', 'GPU'], ['tempHot', 'Hot spot'], ['memTemp', 'Memory']],
     top: (a, m) => Math.max(100, m.tempMax || 0, m.tempShut || 0), mark: m => m.tempWarn || m.tempSlow },
   { key: 'pw', title: 'Power', unit: 'w', lines: [['powerW', 'Draw']], top: (a, m) => m.powerLimitW },
@@ -283,6 +284,8 @@ function gpReadings(a) {
   if (a.used != null) add('Dedicated memory', `${gpGB(a.used)}${a.vram ? ` of ${gpGB(a.vram)}` : ''}`);
   if (a.shared != null) add('Shared memory', `${gpGB(a.shared)}${a.sharedMax ? ` of ${gpGB(a.sharedMax)}` : ''}`);
   add('Committed memory', a.committed, gpGB);
+  if (m.wired != null) add('Wired memory', m.wired, gpGB);
+  if (m.alloc != null) add('Allocated memory', m.alloc, gpGB);
   if (m.vramUsed != null && a.used == null) add('Memory in use', `${gpGB(m.vramUsed)}${a.vram ? ` of ${gpGB(a.vram)}` : ''}`);
   add('GPU load', m.util, F.pct); add('Memory controller load', m.memUtil, F.pct);
   add('Temperature', m.temp, F.c); add('Hot spot', m.tempHot, F.c); add('Memory temperature', m.memTemp, F.c);

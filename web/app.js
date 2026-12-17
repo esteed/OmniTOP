@@ -1064,7 +1064,7 @@ const portsLocal = { dyn: { start: 49152, end: 65535 } };   // this PC's, from /
 const portsOwnName = () => portsOf === 'local' ? "This app's own traffic" : "Its agent's own traffic";
 
 function portsInfo(id = portsOf) {
-  const s = id !== 'local' && typeof pm !== 'undefined' ? pm.get(id) : null;
+  const s = typeof pm !== 'undefined' ? pm.get(id) : null;   // the local machine's meta arrives too
   return s && s.info;
 }
 
@@ -1074,7 +1074,7 @@ function portsLook() {
   const dyn = portsOf === 'local' ? portsLocal.dyn
     : info && info.ports.dynamic ? { start: info.ports.dynamic[0], end: info.ports.dynamic[1] }
       : info && info.os === 'linux' ? { start: 32768, end: 60999 } : { start: 49152, end: 65535 };
-  const os = portsOf === 'local' ? 'windows' : info ? info.os : 'linux';
+  const os = info ? info.os : portsOf === 'local' ? 'windows' : 'linux';
   if (dyn.start !== state.dyn.start || dyn.end !== state.dyn.end || os !== state.os) {
     state.dyn = dyn;
     state.os = os;

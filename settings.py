@@ -1,14 +1,17 @@
 """OmniTOP's settings file: the remote machines to watch.
 
 The app writes it (the Remote tab's Add and Edit forms); nobody needs to edit it
-by hand. It's JSON, in %LOCALAPPDATA%\\PortTrafficViz\\settings.json:
+by hand. It's JSON, in the app data folder's settings.json (~/Library/Application
+Support/PortTrafficViz/settings.json on macOS, %LOCALAPPDATA%\\PortTrafficViz
+\\settings.json on Windows):
 
     {"machines": [{"id": "m1", "name": "File server", "address": "192.168.1.30",
                    "port": 7820, "os": "linux"}],
      "discover": true, "ignored": ["192.168.1.44:7820"]}
 
 name may be empty (the machine's own host name is shown) and os is what the
-person said it runs: "windows", "linux", "macos" or "" (the agent says what it really is).
+person said it runs: "windows", "linux", "macos" or "" (the agent says what it
+really is).
 discover says whether to look for agents on the local networks (discover.py), and
 ignored lists the ones found that aren't to be offered again.
 
@@ -21,12 +24,18 @@ import ipaddress
 import json
 import os
 import re
+import sys
 import threading
 
 AGENT_PORT = 7820
-APP_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "PortTrafficViz")
+IS_MAC = sys.platform == "darwin"
+if IS_MAC:
+    APP_DIR = os.path.expanduser("~/Library/Application Support/PortTrafficViz")
+else:
+    APP_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "PortTrafficViz")
 PATH = os.path.join(APP_DIR, "settings.json")
-CPU_GRAPH = os.path.join(os.environ.get("LOCALAPPDATA") or "", "CpuGraph", "settings.ini")
+CPU_GRAPH = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~/Library/Application Support"),
+                         "CpuGraph", "settings.ini")
 SYSTEMS = ("", "windows", "linux", "macos")
 MAX_NAME = 64
 MAX_IGNORED = 500
@@ -80,6 +89,8 @@ def clean(fields: dict) -> dict:
     if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
         raise Invalid("port", "Use a port from 1 to 65535.")
     system = str(fields.get("os") or "").lower()
+    if system == "mac":                    # what builds before 2.3.1 saved
+        system = "macos"
     if system not in SYSTEMS:
         raise Invalid("os", "Choose Windows, Linux or macOS.")
     return {"name": name, "address": address, "port": port, "os": system}

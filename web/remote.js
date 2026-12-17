@@ -584,10 +584,19 @@ function rHelp() {
         rOldAgent === 'linux' ? '<br><code>--replace</code> stops the cpugraph-agent it runs now, which has that port.'
           : '<br>If it already runs cpugraph-agent, add <code>--replace</code>.') +
       step('Come back here and choose <b>Test connection</b>.') +
-      '</ol><p class="rnote">No sudo there, or no Python (a minimal Debian, say)? Sign in as root (<code>su -</code>), ' +
+      '</ol><p class="rnote">To remove it: <code>sudo python3 omnitop-agent.py --uninstall</code></p>' +
+      '<p class="rnote">No sudo there, or no Python (a minimal Debian, say)? Sign in as root (<code>su -</code>), ' +
       '<code>apt install python3</code> if it\'s missing, and run the same command without <code>sudo</code>.</p>' +
-      '<p class="rnote">TrueNAS? Copy it to a pool, and add <code>--dir /mnt/POOL/omnitop-agent</code>: then it\'s kept across TrueNAS updates.</p>' +
-      '<p class="rnote">To remove it: <code>sudo python3 omnitop-agent.py --uninstall</code></p>';
+      '<p class="rnote">TrueNAS? Copy it to a pool, and add <code>--dir /mnt/POOL/omnitop-agent</code>: then it\'s kept across TrueNAS updates.</p>';
+  } else if (os === 'macos') {
+    html = '<h3>Installing the agent on macOS</h3><ol>' +
+      step('Copy OmniTOP to the Mac: the folder the app runs from, with desktop.py in it (a USB stick, a share, AirDrop).') +
+      step('On that Mac, open a terminal in that folder, and run:', code(`python3 desktop.py --install-agent${odd ? ` --agent-port ${port}` : ''}`),
+        `macOS asks for an administrator password. The agent is copied to /Library/Application Support/OmniTOP agent, starts with the system (launchd), and the firewall is told to let TCP port ${port} in. This agent can also watch the Mac's ports (the Ports page).`) +
+      step('Come back here and choose <b>Test connection</b>.') +
+      '</ol><p class="rnote">To remove it: <code>python3 desktop.py --uninstall-agent</code></p>' +
+      '<p class="rnote">Rather have the one-file agent, which can\'t watch a Mac\'s ports? <button type="button" data-get="linux">Save omnitop-agent.py</button> <span class="rsaved" id="rsaved"></span> ' +
+      `copy it to the Mac, and run ${code(`ssh -t you@${shell} sudo python3 omnitop-agent.py --install${odd ? ` --port ${port}` : ''}`)} there — or just choose <b>Install</b> above, which signs in with SSH and does all of it. If ours is installed, remove it first so the port is free.</p>`;
   } else {
     html = `<h3>${n && !n.replace ? 'Updating' : 'Installing'} the agent on Windows</h3>` +
       (rOldAgent === 'windows' ? '<p class="rnote">This PC runs an older agent, which sends no memory. These steps replace it.</p>'
